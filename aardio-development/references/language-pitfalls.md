@@ -197,6 +197,8 @@ if(s != null and #s > 0){ }
 
 同理，函数返回 `null` 与返回 `""` 是两种情况，别混用。
 
+**并且这一条直接决定了 `:` 和 `?:` 的行为**——见第 18 条，那个坑会静默改掉你的数据。
+
 ## 9. 字符串与模式匹配（这里最容易凭其他语言的经验写错）
 
 | 调用 | 返回 |
@@ -344,3 +346,135 @@ liveStream.stats = function(){ ... };       // 静态赋值把上面的实例方
 - 实例方法和静态成员**用不同名字**（`getStats()` / `stats()`、`instanceBus()` / `latest()`）；
 - 「日志一行都没写 + 进程消失」这个组合，先怀疑爆栈/递归，再看其它；
 - 想确认可以用二分法：注释掉可疑的函数体，看进程是否还活着。
+
+## 16. `sleep` 不处理窗口消息，`win.delay` / `thread.delay` 才处理
+
+这条看起来像常识，但它是「界面莫名卡死」和「异步服务端整个停摆」的同一个根因。
+
+实测方法（5 行）：界面线程里挂一个 50ms 定时器，然后分别延时 1 秒，数定时器走了几次。
+
+```aardio
+winform.setInterval(function(){ ticks = ticks + 1; }, 50);
+..sleep(1000);                 // ticks 不变（0 次）
+..win.delay(1000);             // ticks 涨 17 次
+..thread.delay(1000);          // ticks 涨 16 次
+```
+
+`thread.delay` 是**按线程类型自动分流**的版本：界面线程（导入过 win / win.ui）里执行
+`win.delay`，普通工作线程里退化成 `sleep`。所以「一份代码要同时能跑在 UI 线程和工作线程」
+时，等待一律写 `..thread.delay(ms)`，不要写 `..sleep(ms)`。
+
+推论：任何「轮询等状态变化」的循环（等帧、等任务、等 flag），如果可能被 UI 线程执行，
+就必须用 `thread.delay`；只有确定在工作线程里才可以用 `sleep`。
+
+## 17. `error(null)` 是"安静地终止当前协程"，但 `catch` 能捕到
+
+aardio 标准库常用 `error(null)` 从深层逻辑里直接解栈（例如 HTTP 框架的 `response.close()`：
+关闭响应后抛 `error(null)` 结束这个请求的 fiber）。它没有消息文本：
+
+```aardio
+try{ ..error(null); } catch(e){ tostring(e) }   // -> "null"
+```
+
+所以 handler 里 `catch` 到的错误是 `null` 时，不要以为是"没错误"，
+它往往意味着"框架已经把这个响应关掉了"。这时**不能再写响应体**，只能退出：
+
+```aardio
+catch(e){
+	if(!response._headersWritten) response.errorStatus(500, tostring(e));
+	//否则什么都不做，让框架收尾
+}
+```
+
+## 18. `a : b` 是「按真值取默认」，会吃掉 `false` / `0`；它还会污染 `?:`
+
+**这是最危险的一条：不报错、不抛异常，数据被静默替换。**
+
+`a : b` 不是空值合并（null coalescing），而是「a 为假值就取 b」。而 aardio 的假值包括
+`false` 和 `0`（空串反而是真）。实测（逐条打印过）：
+
+| 表达式 | 结果 |
+| --- | --- |
+| `(false) : true` | **`true`** |
+| `(false) : false` | `false` |
+| `(0) : 25` | **`25`** |
+| `(0.0) : 25` | **`25`** |
+| `(null) : 7` | `7` |
+| `("") : "DEFAULT"` | `""`（空串是真，不替换） |
+| `(1) : 25` | `1` |
+
+后果一：**三元表达式在真分支为假值时退化成假分支**。
+
+```aardio
+var KIND_KEYFRAME = 0;
+var KIND_PATCH    = 1;
+var kind = isKey ? KIND_KEYFRAME : KIND_PATCH;
+// 实测 kind == 1（！）—— true ? 0 : 1 的结果是 1
+```
+
+真实事故：推流库里写 `(frame.keyframe ? FS_KIND_KEYFRAME : FS_KIND_PATCH)`，
+关键帧常量正好是 `0`，于是**每一张关键帧都被标成补丁**发出去。接收端永远等不到
+「先清画布」的指令，画面拼成一团，而服务端日志一切正常、字节数也对。
+
+后果二：任何 `bus.get(k) : 默认值` 的写法都会把显式传入的 `0`/`false` 换成默认值：
+
+```aardio
+// 用户传 { targetFps = 0 } 表示「不节流」，结果被悄悄换成默认 25
+init[k] = (this.options[k] !== null) ? this.options[k] : v;   // ✗ 0 会走 else
+init[k] = bus.get("opt." .. k) : 25;                          // ✗ 同样是 0 → 25
+```
+
+**写法约定（本技能包统一口径）：**
+
+```aardio
+// ✓ 三元：真分支永远不要放 0 / false / null
+var kind = FS_KIND_PATCH;
+if(frame.keyframe){ kind = FS_KIND_KEYFRAME; }
+
+// ✓ 取默认：显式判 null
+if(v === null or v === undefined){ v = default } else { out[k] = v; }
+
+// ✓ 只想「空就换默认」，明确知道 0 也算空时，才用 :
+var ms = opt.timeoutMs : 3000;
+```
+
+排查特征：**日志/统计全对，但某一个字段的值恰好等于默认值**。
+第一位怀疑对象就是这里；用 `tostring()` 打印前后值，或直接读出来比较。
+
+## 19. `string.byte(str, i)` 返回「从 i 开始的全部字节」，不是第 i 个字节
+
+它是个多返回值函数（本质是给 `for` 用的迭代式返回），只在「当单个值使用」时才碰巧正确。
+
+```aardio
+var s = "ABCDEFGHIJKL";
+var a, b, c = ..string.byte(s, 3);    // a=67 'C', b=68 'D', c=69 'E'  ← 后面全给出来了
+var x = ..string.byte(s, 3);          // x=67，只取第一个，看起来正常
+```
+
+两个致命副作用：
+
+1. **大字符串直接栈溢出**。返回值个数 ≈ 剩余字节数，18 万字节的 JPEG 会报：
+
+```
+{Error}:stack overflow (string slice too long)
+```
+
+   实测临界点在 4~6 万字节之间（4 万 OK、6 万抛错）。
+2. **一放进别的函数参数里就炸**。多返回值会被摊平成多个实参：
+
+```aardio
+..tostring(..string.byte(s, 3))       // -> tostring(67, 68, 69) -> base out of range
+```
+
+**安全写法：先 `sub` 出单个字节再取。**
+
+```aardio
+var head = ..string.sub(packet, 1, 12);                     //只切需要的头部
+var kind = ..string.byte(..string.sub(head, 3, 3), 1);      //✓ 第 3 个字节
+var mag  = ..string.hex(..string.left(packet, 4), " ");     //✓ 或者整段转 hex 再看
+```
+
+顺带两条相关实测：
+- `string.hex(s, " ")` 每个字节前都带分隔符（首字节前也有一个空格），比较前先 `string.trim`；
+- `s[[n]]` 取的是**字符**（可能多字节），取字节值必须走 `string.byte`。
+

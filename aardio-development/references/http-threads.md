@@ -312,3 +312,81 @@ var app = function(response, request){
 
 「开箱即用」的诱惑用一个**可选范例文件**满足（例如 `lib/x/streamServer.aardio`），
 但**不要**把它写进 `_.aardio` 的 import 链——`import x` 时不应该连带拉进 HTTP 依赖。
+
+## 12. asyncHttpServer 与 simpleHttpServer：能不能换、换了差在哪
+
+两个服务端是**完全不同的执行模型**，同一个 handler 写法的适配成本不一样。
+判断标准不是"接口像不像"，而是"handler 跑在哪个线程、能不能阻塞"。
+
+| | `simpleHttpServer` | `asyncHttpServer` |
+| --- | --- | --- |
+| handler 运行位置 | 独立工作线程池（`threadNum`，默认 8） | **UI 线程**里的 `fiber` |
+| handler 能否阻塞 | 可以，睡多久都行 | **不能**，睡住就是整个界面停摆 |
+| 唤醒方式 | 线程自然推进 | `fiber.resume` 只调**一次**；handler 里 `yield` 出去**没人再唤醒** |
+| 长连接推流 | 占一个线程，天然支持多路 | 只能"在 handler 里跑到结束 + 自己泵消息" |
+| 并发推流 | 每路一个线程，互不影响 | 会嵌套，只有最内层能推进 |
+| 挂 handler | `mainThread(app)` / `new(app)` | `srv.httpHandle = app`（构造函数不收 app） |
+| 额外要求 | 无 | 必须有 `win.loopMessage()`，服务端跑在界面线程 |
+
+### 12.1 关键事实：`sleep` 不泵消息，`win.delay` / `thread.delay` 泵
+
+这是整件事的根因，可以 5 行代码测出来：界面线程里放 50ms 定时器，
+然后分别 `sleep(1000)`、`win.delay(1000)`，看定时器走了几次。
+
+实测结果：`sleep(1000)` 期间 **0 次**；`win.delay(1000)` **17 次**；`thread.delay(1000)` **16 次**。
+
+所以在异步服务端里，按下面这样写推流循环：
+
+```aardio
+// ❌ 异步服务端下：整个界面线程连同 GUI 一起冻住
+while(还活着){ if(有新帧) response.write(pkt); else ..sleep(8); }
+
+// ✅ 用 thread.delay：界面线程里自动变成 win.delay（边等边处理消息），
+//    普通工作线程里自动退化成 sleep —— 一份代码两种服务端都能用
+while(还活着){ if(有新帧) response.write(pkt); else ..thread.delay(8); }
+```
+
+实测对比（同一份代码，只改等待函数，端口 8092，推流同时每 0.4s 打一次业务路由）：
+
+| 等待方式 | 业务路由 | 推流 |
+| --- | --- | --- |
+| `sleep` | 28 秒采样内 **0 次成功**（全部超时） | 字节还在流，但吞吐 ~130KB/s 且频繁停顿 |
+| `thread.delay` | **46/46 成功**，平均 16ms、最大 152ms | 20 秒连续 5.1MB（~416KB/s） |
+
+### 12.2 代价：单线程下多客户端会互相饿死
+
+泵消息时新连接进来，`onHttpRead` 会在**当前 fiber 内部**再起一个 fiber 跑它的 handler。
+于是形成嵌套：外层 fiber 只有在内层返回后才可能继续推进，而内层是死循环不会返回。
+结果就是"最里面那个客户端独占一切"。
+
+5 路并发同时拉流的实测（每路 8 秒累计字节）：
+
+```
+simpleHttpServer   2815 / 2928 / 2832 / 3052 / 3024 KB   ← 5 路都完整
+asyncHttpServer    3688 /  471 /    0 /  299 /    0 KB   ← 4 路被饿死
+```
+
+**结论：异步服务端只适合"一个观看端 + 一批普通接口"。要多路同时看屏幕流，必须用 simpleHttpServer。**
+
+### 12.3 传输细节差异
+
+- **keep-alive 会走 chunked**：`asyncHttpServer` 的 `request.keepAlive` 只有在请求头显式带
+  `Connection: keep-alive` 时才为真；为真且没有 `Content-Length` 时自动 `Transfer-Encoding: chunked`，
+  每条 `response.write()` 变成一个 chunk。浏览器/fetch 会自动解码，前端不用管；
+  自己写裸 socket 客户端时才需要处理分块。
+- **断开检测**：客户端断开后 `response.write()` 返回 `false`，错误串是
+  `Connection reset by peer #10054`（正常断开）或 `TCP 客户端已断开`（对端对象已销毁）。
+  别把 `write` 返回 false 一律当成"发送缓冲满"——10035 那种情况框架会**缓存并返回 true**。
+- **`response.close()` 会在 fiber 内抛 `error(null)`** 来解栈，`try/catch` 能捕到，
+  `tostring(e)` 就是 `"null"`。所以 handler 里 `catch` 必须先用 `response._headersWritten`
+  判断能不能再写错误页，否则会往二进制流里混 HTML。
+- 异步版对 `/config/`、`/lib/` 开头的路径**硬编码 403**；静态资源不要放在这两个前缀下。
+
+### 12.4 选型建议
+
+| 场景 | 选哪个 |
+| --- | --- |
+| 屏幕流要多人同时看 | `simpleHttpServer`（每路一个线程） |
+| 界面程序顺带一个本地接口 + 单路预览 | `asyncHttpServer`（不额外开线程，和 GUI 同一消息循环） |
+| 需要 WebSocket / 单端口多种协议 | `asyncHttpServer` + `onUpgradeProtocol` |
+| 长连接数量不确定、要几百路 | 都不合适，换 WebSocket 或自管 socket |

@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、结构体尺寸错位、未找到扩展库、工作线程读不到文件、打包后嵌入资源失效 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、结构体尺寸错位、未找到扩展库、工作线程读不到文件、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -19,6 +19,7 @@ aardio 是一门「小语法 + 直连 Win32」的桌面脚本语言：语法接�
 - 多线程、跨线程共享数据、线程里读文件；
 - 拆分 lib 用户库、要保证可迁移；
 - 做屏幕采集（DXGI Desktop Duplication）与增量帧编码；
+- 做**跨语言二进制协议**（字节流要喂给浏览器/别的语言写的接收端，或反过来）；
 - IDE 无法从命令行启动脚本，需要自动化运行 / 编译；
 - 出现本手册「错误速查」里的报错。
 
@@ -72,6 +73,9 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 | 9 | 结构体字段用 `INT`（4 字节）表示 BOOL/BOOLEAN，嵌套结构体写内联匿名 `struct X = { ... }` | 结构体短一截，所有 API 读写错位 |
 | 10 | 没有 `finally`；`continue`/`break` 不能出现在 `catch` 块里 | 语法错误 |
 | 11 | 类必须先声明，再写 `类名.静态成员 = function`；且**实例方法不能与静态成员同名** | 报 `Attempt to _set table` / 静态版覆盖实例方法，方法自我递归 → 爆栈，**进程直接消失** |
+| 12 | 界面线程里等待/轮询要用 `..thread.delay(ms)`（界面线程自动变 `win.delay`），**不要用 `sleep`** | `sleep` 不处理窗口消息，界面卡死；异步 HTTP 服务端下等于把整个服务循环停掉 |
+| 13 | `a ? b : c` 的**真分支禁止放 `0` / `false`**；`x : 默认值` 会吃掉显式传入的 `0` / `false` | 值被静默换成假分支/默认值（`true ? 0 : 1` == `1`），日志全对但数据错 |
+| 14 | 取单个字节必须 `string.byte(string.sub(s,i,i),1)`，不要 `string.byte(s,i)` | 大字符串 `stack overflow (string slice too long)`；放进别的函数参数里报 `base out of range` |
 
 ## 第 3 步：调用 Win32 / COM 的标准姿势
 
@@ -107,6 +111,9 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 - 日志控件用 `listbox` + `add()` + `ensureVisible()`，时间戳用 `..time().format("%H:%M:%S")`；
 - HTTP 用 `wsock.tcp.simpleHttpServer.mainThread(app)`：`start(ip,port)` / `stop()` 可反复调用，
   适合绑在按钮上；`run()` 会阻塞，只能放线程；
+- 老工程若用 `wsock.tcp.asyncHttpServer`（单线程异步）：handler 跑在 **UI 线程的 fiber** 里，
+  `mainThread(app)` 换成 `srv.httpHandle = app`，运行前必须有 `win.loopMessage()`；
+  长连接推流只能单路（多路会因 fiber 嵌套互相饿死，实测 5 路里 4 路拿不到数据）；
 - 传给服务端的 `app` 函数必须自包含（只 import，不引外层变量）；
 - 网页等静态资源用 `$` **编译期内嵌**：发布后不依赖 EXE 旁的文件夹，
   也绕开工作线程基准目录被 `documentRoot` 改过的问题。
@@ -133,6 +140,13 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | `string.match` 匹配不到含 `:` `.` 的字符串 | 模式串里 `.` 是任意字符、**`:` 是多字节字符（中文）**，不是冒号/点 | 纯文本查找改用 `string.indexOf` + `left/right` |
 | `导入库失败,未找到扩展库: xxx` | ① 工程 `lib/` 下确实没有该目录；② 从 IDE 刚打开就抢跑运行，库索引还没建立 | 先确认 `lib/<name>/_.aardio` 存在；再延迟 1~2 秒重跑 |
 | `catch` 里 continue 报语法错 | 语言限制 | 用 if 反向判断跳过 |
+| 换成 `asyncHttpServer` 后界面卡死、其它路由全超时 | handler 跑在 **UI 线程的 fiber** 里，循环里 `sleep` 把消息循环停掉了（`sleep` 不处理消息） | 等待改 `..thread.delay(ms)`（界面线程自动走 `win.delay`） |
+| 异步服务端多路推流只有一路有数据，其它 0 字节 | 泵消息导致后到请求在当前 fiber 内**嵌套**执行，只有最内层能推进 | 单路预览用异步；多路并发换 `simpleHttpServer` |
+| `serveStream` 的 handler 里 `catch` 捕到的错误是 `null` | 框架的 `response.close()` 会抛 `error(null)` 解栈 | 正常现象；先判 `response._headersWritten` 再决定能否补错误页 |
+| 某个字段的值恰好等于默认值，日志却全对 | `x : 默认值` 按真值取默认，显式传入的 `0` / `false` 被换成默认值 | 改成显式判 `null`；见 `references/language-pitfalls.md` §18 |
+| `true ? 0 : 1` 得到 `1`；关键帧被当成补丁发出去，画面拼不起来 | 三元真分支为 `0` 会退化到假分支 | 真分支一律用 `if/else` 赋值；线格式常量 `0` 尤其危险 |
+| `stack overflow (string slice too long)` / `base out of range` | `string.byte(s,i)` 返回的是「从 i 开始的全部字节」多返回值，不是单个字节 | 先 `string.sub(s,i,i)` 再取，见 `references/language-pitfalls.md` §19 |
+| 结构体明明按文档写的，`raw.sizeof` 却大了 8 字节 | aardio 结构体按 4 字节对齐，`INT` 宽字段会把紧凑头撑开（12 字节变 20） | 用来做线格式时改成 `WORD×4 + INT` 摆成 12，并写字节级断言（见 `references/binary-protocol.md`） |
 
 ## 资源索引
 
@@ -140,10 +154,11 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | --- | --- |
 | `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法 |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
-| `references/http-threads.md` | simpleHttpServer 全用法、流式响应、线程模型、thread.table 总线 |
+| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、流式推流、线程模型、thread.table 总线 |
 | `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
+| `references/binary-protocol.md` | 跨语言线格式：抄现成格式、12 字节紧凑头对齐写法、字节级自检、reserved 复用、四层验证（含第三方页面 CDP 验证法） |
 | `scripts/aardio_ide.py` | 命令行驱动 IDE：`find` / `open` / `run` / `cmd`，路径自动探测 |
 | `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库） |
