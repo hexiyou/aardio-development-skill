@@ -1,0 +1,206 @@
+# 界面与工程组织
+
+aardio 的界面是**纯 Win32 控件**，写法是把控件属性写成一张表交给 `win.form`。
+IDE 设计器生成的 `/*DSG{{*/ ... /*}}*/` 块可以手改，改完设计器仍能识别（保持块内格式）。
+
+---
+
+## 1. 主窗口骨架
+
+```aardio
+import win.ui;
+
+/*DSG{{*/
+var winform = win.form(text="我的工具";right=780;bottom=520)
+winform.add(
+	logBox={cls="listbox";left=12;top=12;right=768;bottom=418;bgcolor=0xFFFFFF;
+	        anchors={left=1;top=1;right=1;bottom=1};edge=1;items={};vscroll=1;z=1};
+	btnRun={cls="button";left=244;top=432;right=374;bottom=466;text="开始";z=2}
+)
+/*}}*/
+
+winform.show();
+return win.loopMessage();
+```
+
+- `/*DSG{{*/` 与 `/*}}*/` 是设计器的锚点，不要删；里面保持「一个控件一行/一段」，避免设计器解析失败。
+- `anchors={left=1;top=1;right=1;bottom=1}` 才会随窗口缩放；不写就是固定位置。
+- `z` 决定叠放次序，必须唯一。
+- 以 `win.loopMessage()` 结尾把消息循环交给系统；**不要自己写 while 循环**。
+
+## 2. 控件与事件
+
+| 控件 `cls` | 常用属性 | 常用事件 |
+| --- | --- | --- |
+| `button` | `text`、`disabled` | `oncommand(id, event)` |
+| `edit` | `text`、`edge`、`disabled` | `oncommand` |
+| `static` | `text`、`transparent` | — |
+| `listbox` | `items`、`vscroll` | `oncommand` |
+| `checkbox` | `checked` | `oncommand` |
+
+```aardio
+winform.btnRun.oncommand = function(id, event){
+	winform.btnRun.disabled = 1;
+	try{
+		doWork();
+	}
+	catch(e){
+		winform.logBox.add("失败：" ++ tostring(e));
+	}
+	winform.btnRun.disabled = 0;
+}
+
+winform.onClose = function(hwnd, message, wParam, lParam){
+	//在这里释放线程、关服务，返回 true 才是真的关闭
+	if(svc){ svc.stop(); svc = null; }
+	return true;
+}
+```
+
+## 3. 日志面板（最简单的调试手段）
+
+没有控制台时，`listbox` 就是日志窗口：
+
+```aardio
+var logLine = function(msg){
+	var ts = ..time().format("%H:%M:%S");
+	var n = winform.logBox.add("[" ++ ts ++ "] " ++ tostring(msg));
+	winform.logBox.ensureVisible(n);      //自动滚到底
+}
+```
+
+- 永远用 `tostring(msg)` 包一层，错误对象也能打；
+- 多行错误压成一行再进状态栏：`string.split(s, '\n')` 取第一个非空行；
+- 定时刷新状态栏用 `winform.setInterval(fn, 1000)`，**不要在界面线程 sleep 轮询**。
+
+## 4. 定时器与线程的边界
+
+```aardio
+winform.setInterval(refreshStat, 1000);   //界面线程定时器，1 秒
+```
+
+界面线程只做三件事：读总线 → 更新控件 → 转发用户操作。
+耗时活（抓屏、编码、网络）全部在库内部的线程里；界面通过 `thread.table` 读状态。
+**不要在线程里碰 `winform`**，要更新界面就置标志让定时器去读。
+
+## 5. `.aproj` 工程文件
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<project ver="10" name="MyTool" libEmbed="true" ui="win" output="MyTool.exe"
+         CompanyName="aardio" FileDescription="说明" publishDir="/dist/">
+	<file name="main.aardio" path="main.aardio"/>
+	<folder name="网页资源" path="web" embed="false"/>
+	<folder name="测试脚本" path="test" embed="false"/>
+</project>
+```
+
+- `embed="true"` 的目录会作为**资源文件**打包，运行时用 `/web/index.html` 这类路径 `string.load`；
+- `embed="false"` 的目录（网页、测试、工具）不打包，调试期照常可用；
+- `libEmbed="true"` 表示 `lib/` 也打包进去；
+- 输出目录由 `publishDir` 决定，发布产物落在 `dist/`；
+- 不要在 `.aproj` 里写 XML 注释 —— IDE 会重写这个文件，注释和手改的属性可能丢失，说明写到 README。
+
+## 5.1 把文件编进 EXE：`$` 包含操作符（首页白屏就查这里）
+
+**发布后读不到网页/资源，是这个语言最高频的"本地能跑、exe 不行"问题。**
+
+根因：路径以单个 `/` 开头表示「应用程序基准目录」——开发时是工程根目录，
+**发布后变成 EXE 所在目录**。此时 `web/` 并不在 EXE 旁边，`string.load` 自然失败。
+
+正确做法是把文件**编译期**嵌进去：
+
+```aardio
+var _page = $"/web/index.html";          //主程序自己的资源：工程根 / EXE 目录
+var _opt  = $"?/web/optional.css";       //开头加 ?：文件不存在时返回 null，而不是编译报错
+
+var _libPage = $"?~/lib/dxgi/web/index.html";  //库自带的资源：按"库搜索根"找
+```
+
+实测行为（IDE 2026-12 版）：
+
+| 写法 | 编译期去哪找 | 说明 |
+| --- | --- | --- |
+| `$"/web/a.html"` | 应用程序基准目录（开发时工程根，发布时 EXE 目录） | 只认宿主，库拷到别的工程就失效 |
+| `$"~/lib/<name>/web/a.html"` | 库搜索根：工程 `lib\` → 安装目录 `lib\` → 用户库 | **库自带资源必须用这个** |
+| `$"?..."` | 同上，但文件缺失时给 `null` | 让"没有页面的工程"也能编译 |
+
+`~` 只在**编译期**有意义：运行时 `io.fullpath("~")` 会得到一个名为 `~` 的普通子目录，别拿去读文件。
+
+- 路径以 `/` 开头 = 应用程序基准目录（开发时工程根；发布后 EXE 目录，但编译期已固化，无关）；
+- `$` 是**原样二进制嵌入**，不会编译 aardio 源码 —— 嵌源码请用内嵌资源目录 + `string.load`；
+- **已被 `$` 包含的文件不要再放进 `embed="true"` 目录**，否则同一份文件嵌两次，EXE 白胖。
+
+改完要**重新发布**才生效；IDE 里按 F5 每次都会重新编译，所以开发时感觉不到差别。
+
+如果确实要读内嵌资源目录（`embed="true"`）的文件，才需要双兜底：
+
+```aardio
+var candidates = { "/web/index.html" };                 //发布后的资源路径
+var abs = ..io.fullpath("/web/index.html");             //IDE 调试时的硬盘路径
+if(abs) ..table.push(candidates, abs);
+for(i=1;#candidates;1){
+	if(..io.exists(candidates[i], 0)){ s = ..string.load(candidates[i]); break; }
+}
+```
+
+判断到底哪条路生效，最直接的办法：把 exe **单独**复制到一个空目录运行，
+功能还正常就说明真的嵌进去了。
+
+## 6. 用户库的组织方式
+
+```
+lib/myapp/_.aardio         索引：import 各模块 + namespace myapp;
+lib/myapp/core.aardio      必须含 class core{...}
+lib/myapp/server.aardio    必须含 class server{...}
+```
+
+索引文件的作用是「一次 import 拿到整包」，同时给 IDE 补全提供根名字：
+
+```aardio
+//lib/myapp/_.aardio
+import myapp.core;
+import myapp.server;
+namespace myapp;
+```
+
+拆库的判断标准：**这段代码离开当前界面还能用吗？**
+能用 → 进 `lib/`；只有当前窗口会用 → 留 `main.aardio`。
+本案例的硬约束就是：`main.aardio` 只放界面 + 启停转发，DXGI 全部在 `lib/dxgi/` 下，
+这样整个目录能原样拷到下一个工程。
+
+## 7. intellisense 注释
+
+库文件末尾加一段，IDE 里悬停和补全就有说明：
+
+```aardio
+/**intellisense()
+myapp.core = 一句话说明这个类是什么。
+myapp.core(.(a,b) = 构造参数说明。
+!myapp_core.run(__/*参数说明*/) = 方法返回值说明。
+!myapp_core.name = 属性说明。
+end intellisense**/
+```
+
+规则：类用 `myapp.core`，实例成员用 `myapp_core.xxx`（下划线代替点）。
+它只是注释，写错不影响运行，但**一旦写错 IDE 补全就消失**，容易误判成"库没加载"。
+
+## 8. 单实例与启动参数
+
+```aardio
+import process;
+if(..process.exist("MyTool.exe", 2)){       //已有实例
+	..win.msgbox("程序已在运行");
+	return;
+}
+```
+
+命令行参数用 `.._ARGV`（表，`_ARGV[1]` 起为参数）。
+aardio 从 IDE 运行时 `_ARGV` 是空表，不要用它判断"是否被双击运行"。
+
+## 9. 关窗即退出的陷阱
+
+默认关闭主窗口后，如果还有线程在跑，进程可能残留。
+标准收尾：在 `onClose` 里停掉所有线程与网络，再 `return true`。
+如果线程需要时间退出，先置 `closed` 标志、`sleep` 一小会儿再返回，
+否则用户会看到「窗口关了但 exe 还在任务管理器里」。

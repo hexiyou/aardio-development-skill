@@ -1,0 +1,50 @@
+//main.aardio —— 入口：只放界面 + 事件转发，不写业务实现
+//
+//业务代码全部在 lib/<name>/ 下，这样整个目录能原样拷到别的工程复用。
+//本骨架把 demo.core 的一个计数器接到按钮上，改造成真实功能时：
+//   1. 把 lib/demo/ 改名成你的库名（同时改 _.aardio 和各文件的 namespace / import）；
+//   2. 在 lib 里写实现，main 里只留「收参数 -> 调库 -> 打日志」。
+
+import win.ui;
+import demo;
+
+/*DSG{{*/
+var winform = win.form(text="aardio 工程骨架";right=620;bottom=400)
+winform.add(
+	logBox={cls="listbox";left=12;top=12;right=608;bottom=344;bgcolor=0xFFFFFF;anchors={left=1;top=1;right=1;bottom=1};edge=1;items={};vscroll=1;z=1};
+	btnTick={cls="button";left=12;top=354;right=132;bottom=388;text="调用 lib";z=2};
+	btnClear={cls="button";left=144;top=354;right=244;bottom=388;text="清空日志";z=3}
+)
+/*}}*/
+
+//--------------------------------------------------------------------------
+// 日志：listbox 就是 aardio 的"控制台"
+//--------------------------------------------------------------------------
+var logLine = function(msg){
+	var ts = ..time().format("%H:%M:%S");
+	var n = winform.logBox.add("[" ++ ts ++ "] " ++ tostring(msg));
+	winform.logBox.ensureVisible(n);
+}
+
+//--------------------------------------------------------------------------
+// 业务对象（界面线程只持有引用，实现全在 lib 里）
+//--------------------------------------------------------------------------
+var core = demo.core("骨架示例");
+
+winform.btnTick.oncommand = function(id,event){
+	var n = core.tick();
+	logLine("tick #" ++ n ++ "  " ++ core.info());
+}
+
+winform.btnClear.oncommand = function(id,event){
+	winform.logBox.clear();
+}
+
+winform.onClose = function(hwnd,message,wParam,lParam){
+	//有线程/服务时在这里停掉，再返回 true
+	return true;
+}
+
+winform.show();
+logLine("就绪：业务在 lib/demo/core.aardio，界面只做转发。");
+return win.loopMessage();

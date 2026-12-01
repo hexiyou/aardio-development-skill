@@ -1,0 +1,45 @@
+//lib/demo/core.aardio —— 可迁移的业务模块（本文件不引用任何界面对象）
+//
+//演示三条硬规则：
+//   1. class 名必须与文件名同名（core），否则 import demo.core 报 namespace not found!
+//   2. ctor 必须是第一个成员，且只能调文件级函数（此时实例还没挂原型）
+//   3. 「_」开头的字段 ctor 外只读，内部可变状态用「$」前缀
+
+namespace demo;
+
+var _init, _tick;      //编译期作用域：先前置声明，再赋值
+
+class core{
+	ctor(name = "demo"){
+		this.name = name;
+		this.$count = 0;
+		this.$t0 = ..time.tick();
+		_init(this);
+	}
+
+	tick = function(){
+		return _tick(this);
+	}
+
+	info = function(){
+		var sec = (..time.tick() - this.$t0) / 1000;
+		return ..string.format("%s 已调用 %d 次，运行 %.1f 秒", this.name, this.$count, sec);
+	}
+}
+
+_init = function(me){
+	me.$count = 0;
+}
+
+_tick = function(me){
+	me.$count = me.$count + 1;
+	return me.$count;
+}
+
+/**intellisense()
+demo.core = 骨架示例模块：一个可迁移的业务类（不含界面逻辑）。
+demo.core(.(name) = 创建实例，@1 为显示名称。
+!demo_core.tick() = 做一次业务动作，返回累计次数。
+!demo_core.info() = 返回当前状态文本。
+!demo_core.name = 实例名称。
+end intellisense**/

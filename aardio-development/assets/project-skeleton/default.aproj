@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<project ver="10" name="MyTool" libEmbed="true" icon="..." ui="win" output="MyTool.exe" CompanyName="aardio" FileDescription="aardio 工程骨架" LegalCopyright="Copyright (C) 2026" ProductName="MyTool" InternalName="MyTool" FileVersion="1.0.0.0" ProductVersion="1.0.0.0" publishDir="/dist/" dstrip="false">
+	<file name="main.aardio" path="main.aardio" comment="main.aardio"/>
+</project>

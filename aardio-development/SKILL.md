@@ -1,0 +1,149 @@
+---
+name: aardio-development
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、结构体尺寸错位、未找到扩展库、工作线程读不到文件、打包后嵌入资源失效 等问题时，使用本技能。
+agent_created: true
+---
+
+# aardio 开发手册
+
+aardio 是一门「小语法 + 直连 Win32」的桌面脚本语言：语法接近 JS/Lua 混合体，
+标准库用原生 Win32 实现，进程是 **32 位**，代码在 IDE 里按 F5 由宿主解释执行。
+它的坑几乎全部集中在 **import/namespace 的登记时序**、**类成员与 ctor 的可见性**、
+**同名成员的覆盖**、**raw 结构体的字节布局**、**线程函数的闭包隔离** 这几件事上。
+
+## 何时使用
+
+- 写新的 aardio 程序 / 给现有工程加功能；
+- 调用 Win32 API、COM 接口、要自己声明 struct 或 vtable；
+- 用 `wsock.tcp.simpleHttpServer` 做 HTTP 接口或推流；
+- 多线程、跨线程共享数据、线程里读文件；
+- 拆分 lib 用户库、要保证可迁移；
+- 做屏幕采集（DXGI Desktop Duplication）与增量帧编码；
+- IDE 无法从命令行启动脚本，需要自动化运行 / 编译；
+- 出现本手册「错误速查」里的报错。
+
+## 第 0 步：动手前先确认三件事
+
+1. **安装目录**：本机为 `H:\Extra\aardio-202612`，IDE 是 `aardio.exe`，标准库在 `lib\`。
+   凡是「aardio 到底怎么行为」的问题，**先 grep 官方库源码**，不要用 JS/Lua/Python 的经验推断：
+   `grep -rn "关键字" H:/Extra/aardio-202612/lib/`。这是唯一可信的证据源。
+2. **宿主是 32 位**：`ptr` / `pointer` / `ADDR` 全是 4 字节，所有 Windows 结构体按 x86 算尺寸。
+3. **aardio 不能从命令行跑脚本**：`aardio.exe xxx.aardio` 只会打开 IDE。运行/调试/打包必须走
+   WM_COPYDATA（见 `references/ide-automation.md`，脚本 `scripts/aardio_ide.py`）。
+
+## 第 1 步：先定工程结构，再写代码
+
+需求只要不是「一次性脚本」，就按下面的结构落盘——这是硬约束，不是风格建议：
+
+```
+main.aardio              只放：界面搭建 + 事件绑定 + 调用 lib（不写业务实现）
+lib/<name>/_.aardio      库索引：import 各子模块 + namespace <name>;
+lib/<name>/<module>.aardio   每个文件一个独立能力，含与文件名同名的 class
+lib/<name>/web/          库自带的资源（页面等），用 $"~/lib/<name>/web/x.html" 内嵌
+test/  tools/            无界面自检脚本 / 自动化脚本
+default.aproj            工程文件（决定哪些目录嵌入 exe）
+```
+
+一条能力一个文件，**业务代码零界面依赖**，这样 `lib/<name>/` 整个目录能直接拷到别的工程。
+`assets/project-skeleton/` 是可用的空骨架，复制后改名字即可。
+
+**边界比分层更重要**：库**不要**替宿主持有 HTTP 服务端/路由表/窗口。宿主（主程序）
+本来就有 `simpleHttpServer` 和多条业务路由时，正确的形态是：
+
+- 库只暴露「数据」和「写进一个 response 对象」的函数，**不 import 任何 HTTP 库**；
+- 路由映射全部留在主程序，接入时只加一行 `if(path == "/xxx"){ ..lib.serveStream(response); return; }`；
+- 实在想要「开箱即用」的封装，另写一个 `*Server.aardio` 当**可选范例**，
+  且**不要**把它列进 `_.aardio` 的 import 链（否则 `import 库` 会连带拉进 HTTP 依赖）。
+
+## 第 2 步：遵守 10 条硬规则
+
+完整解释与反例见 `references/language-pitfalls.md`，这里只列会直接导致失败的：
+
+| # | 规则 | 违反后的现象 |
+| --- | --- | --- |
+| 1 | `import a.b` 要求 `b.aardio` 里存在 **class b** | `namespace not found!` |
+| 2 | 库文件用平铺 `namespace dxgi;`，**不要** `namespace dxgi{ ... }` | 常量静默丢失 / namespace not found |
+| 3 | `ctor` 必须是类里**第一个**成员，且**不能**调 `this.方法()` | ctor 里拿到 null，报调用失败 |
+| 4 | ctor 要走的逻辑写成文件级 `var _fn = function(me,...)`，类方法只做一行转发 | 同 3 |
+| 5 | 文件级 `var` 是**编译期**作用域，互相调用要先前置声明 | 前面写的函数看不到后面的 var |
+| 6 | `_` 开头的实例字段在 ctor 外**只读**；内部可变状态用 `$` 前缀 | 赋值静默失败，状态不更新 |
+| 7 | 类方法里访问全局/命名空间要加 `..`：`..raw.sizeof(...)`、`..dxgi.xxx` | 去 self 上找，得到 null |
+| 8 | 传进 `thread(...)` 的函数按源码重编译，**不能引用外层局部变量** | 线程里全是 null 或直接报错 |
+| 9 | 结构体字段用 `INT`（4 字节）表示 BOOL/BOOLEAN，嵌套结构体写内联匿名 `struct X = { ... }` | 结构体短一截，所有 API 读写错位 |
+| 10 | 没有 `finally`；`continue`/`break` 不能出现在 `catch` 块里 | 语法错误 |
+| 11 | 类必须先声明，再写 `类名.静态成员 = function`；且**实例方法不能与静态成员同名** | 报 `Attempt to _set table` / 静态版覆盖实例方法，方法自我递归 → 爆栈，**进程直接消失** |
+
+## 第 3 步：调用 Win32 / COM 的标准姿势
+
+```aardio
+var d3d11 = ..raw.loadDll("d3d11.dll");                       //模块加载时取一次，别在循环里取
+var api = d3d11.api("D3D11CreateDevice","int(pointer,INT,pointer,INT,pointer,INT,INT,ptr &,INT &,ptr &)");
+var hr, dev, level, ctx = api(...);                            //按声明顺序接所有出参，用 _ 占位
+var obj = ..raw.interface(ptr, IDXGIDevice);                   //裸指针 -> 可点方法的对象
+var desc = DXGI_OUTPUT_DESC();                                 //结构体先实例化再传
+obj.GetDesc(desc);                                             //值传参
+```
+
+要点：返回值顺序严格对应签名（错位是最高频 bug，多一个 `_` 占位就能对齐）；
+vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` 顶住位置；
+结构体尺寸用自检表兜底（见 `references/win32-com.md` 的 `types.check()` 模式）。
+
+## 第 4 步：验证，而不是「看起来对」
+
+任何交付前至少跑通下面三层中的前两层：
+
+1. **无界面自检**：`test/selftest_xxx.aardio` 里 `import` 目标库、断言、把结果写进日志文件；
+   由 `aardio_ide.py run <aproj> test/selftest_xxx.aardio` 触发，读日志文件判断。
+2. **接口级验证**：服务起来后用 curl / Python 独立校验协议字节，不依赖自家网页。
+3. **端到端**：无头浏览器截图确认真的画出了东西；GUI 用真实点击（找到按钮 hwnd 发 BM_CLICK）。
+4. **发布验证**（要出 exe 的必做）：`aardio_ide.py cmd <aproj> publish` 生成 exe，
+   把它**单独**复制到一个空目录运行——只有这时还正常，才说明资源真嵌进去了。
+
+细节与脚本模板见 `references/verification.md`。**「IDE 里没报错」不等于功能正确。**
+
+## 第 5 步：GUI 与 HTTP 的约定动作
+
+- 界面用 IDE 设计器生成的 `/*DSG{{*/ ... /*}}*/` 块，手改后仍能被设计器识别；
+- 日志控件用 `listbox` + `add()` + `ensureVisible()`，时间戳用 `..time().format("%H:%M:%S")`；
+- HTTP 用 `wsock.tcp.simpleHttpServer.mainThread(app)`：`start(ip,port)` / `stop()` 可反复调用，
+  适合绑在按钮上；`run()` 会阻塞，只能放线程；
+- 传给服务端的 `app` 函数必须自包含（只 import，不引外层变量）；
+- 网页等静态资源用 `$` **编译期内嵌**：发布后不依赖 EXE 旁的文件夹，
+  也绕开工作线程基准目录被 `documentRoot` 改过的问题。
+  路径两种写法别混：主程序自己的资源 `$"?/web/index.html"`（应用程序基准目录），
+  库自带的资源 `$"?~/lib/<name>/web/x.html"`（库搜索根，库被拷到别的工程也有效）；
+  开头的 `?` 表示文件缺失时返回 `null` 而不报编译错（详见 `references/gui-and-project.md` §5.1）。
+
+详见 `references/http-threads.md` 与 `references/gui-and-project.md`。
+
+## 错误速查
+
+| 报错 / 现象 | 根因 | 修法 |
+| --- | --- | --- |
+| `namespace not found!` | import 的文件没有同名 class；或用了 `namespace x{}` 块 | 加 `class <文件名>{ ctor(){} }`；常量顶格写 |
+| `Can't modify the constant : 'POINT'` | 用了与内置常量/类型同名的标识符 | 加前缀，如 `dxPoint` / `dxRect` |
+| ctor 里调用方法失败 / 值为 null | ctor 执行时实例未挂原型 | 逻辑移到文件级 `_fn(me,...)` |
+| 赋值不生效 | 字段以 `_` 开头（ctor 外只读） | 改 `$` 前缀 |
+| API 调用返回怪值或崩溃 | 结构体尺寸错 / 出参错位 | 加 `raw.sizeof` 期望值自检表；逐个对齐签名 |
+| 工作线程里 `io.exists` 为 false | 线程基准目录不同 | 界面线程读好内容，经总线/参数传入 |
+| 首页 404，或日志里出现 `/main.aardio`、`/screen/main.aardio` | 服务端会给**任何以 `/` 结尾**的路径补默认文档（默认 `main.aardio`，设 `defaultDocument = null` 也照补，因为 `x : "main.aardio"` 把 null 当缺省） | 在路由函数开头归一化：`/main.aardio`→`/`，`*/main.aardio`→`*/`；别在每条路由里写变体 |
+| 打包后读不到 `web/`、首页白屏 | 运行时用 `/web/...` 读文件，但发布后"应用程序基准目录"变成 EXE 目录 | 改用 `$` 编译期内嵌；库内资源用 `$"?~/lib/<name>/web/..."`；该目录设 `embed="false"` 避免重复嵌入 |
+| 脚本一行日志都没写，IDE 进程直接消失 | 很可能是无限递归（典型：实例方法与静态成员同名，静态版覆盖后方法又调"自己"） | 实例方法换名（如 `getStats`）；本地复现时先怀疑爆栈，别怀疑环境 |
+| 传给 python/curl 的 `/xxx` 参数变成了 `C:/...` | Git Bash（MSYS）把以 `/` 开头的参数当本地路径转换，不是程序的问题 | `MSYS_NO_PATHCONV=1 cmd ...`，或在程序里补前导斜杠 |
+| `string.match` 匹配不到含 `:` `.` 的字符串 | 模式串里 `.` 是任意字符、**`:` 是多字节字符（中文）**，不是冒号/点 | 纯文本查找改用 `string.indexOf` + `left/right` |
+| `导入库失败,未找到扩展库: xxx` | ① 工程 `lib/` 下确实没有该目录；② 从 IDE 刚打开就抢跑运行，库索引还没建立 | 先确认 `lib/<name>/_.aardio` 存在；再延迟 1~2 秒重跑 |
+| `catch` 里 continue 报语法错 | 语言限制 | 用 if 反向判断跳过 |
+
+## 资源索引
+
+| 文件 | 内容 |
+| --- | --- |
+| `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法 |
+| `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
+| `references/http-threads.md` | simpleHttpServer 全用法、流式响应、线程模型、thread.table 总线 |
+| `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件、.aproj 与嵌入资源、库索引与 intellisense |
+| `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
+| `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
+| `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
+| `scripts/aardio_ide.py` | 命令行驱动 IDE：`find` / `open` / `run` / `cmd`，路径自动探测 |
+| `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库） |

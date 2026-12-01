@@ -1,0 +1,8 @@
+//lib/demo/_.aardio —— 库索引
+//
+//作用：让 import demo; 一次拿到整包，并给 IDE 补全提供 demo 这个根名字。
+//索引文件是 import 规则的例外：只需 import 列表 + namespace 声明，不需要同名 class。
+
+import demo.core;
+
+namespace demo;
