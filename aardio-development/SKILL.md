@@ -147,6 +147,12 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | `true ? 0 : 1` 得到 `1`；关键帧被当成补丁发出去，画面拼不起来 | 三元真分支为 `0` 会退化到假分支 | 真分支一律用 `if/else` 赋值；线格式常量 `0` 尤其危险 |
 | `stack overflow (string slice too long)` / `base out of range` | `string.byte(s,i)` 返回的是「从 i 开始的全部字节」多返回值，不是单个字节 | 先 `string.sub(s,i,i)` 再取，见 `references/language-pitfalls.md` §19 |
 | 结构体明明按文档写的，`raw.sizeof` 却大了 8 字节 | aardio 结构体按 4 字节对齐，`INT` 宽字段会把紧凑头撑开（12 字节变 20） | 用来做线格式时改成 `WORD×4 + INT` 摆成 12，并写字节级断言（见 `references/binary-protocol.md`） |
+| 常量在文件级函数里能用，在**类方法体**里是 `null` | 类方法体的裸名走动态查找，`namespace` 块内落到 `self(namespace)` 上 | 类方法里写 `..<ns>.CONST`；见 `references/language-pitfalls.md` §20 |
+| `不支持此操作:_set table` | `raw.loadDll()` 返回 cdata，不能往上挂字段 | 函数指针另存一个 `var`；见 §21 |
+| 编译期 `预期:'<name>' 靠近:'_PKEY_NAME<constant>'` | `_` + 全大写会被词法层当成常量语法 | 换成 `WA_PKEY_*` 这类业务前缀；见 §22 |
+| COM 调用不报错也不返回，日志停在上一行 | 出参用了 `ptr &x` 自动出参，在「只有出参」的形状上会无声卡死 | 声明成 `ptr`，调用方自己 `raw.buffer(4)` 接结果；见 `references/win32-com.md` |
+| 音频流每隔一会儿丢包（约 10%） | `thread.delay(4)` 实际睡 15.6ms，跨过了 20ms 一换的音频包 | 启动时 `winmm.timeBeginPeriod(1)`；见 `references/wasapi-audio.md` §7 |
+| 收到的 HTTP 502，服务端日志却什么都没有 | 参数被 shell 改写（`/audio/stream` → `C:/…`），请求打到了系统代理 | 传整条 URL 或 `MSYS_NO_PATHCONV=1` |
 
 ## 资源索引
 
@@ -160,5 +166,6 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
 | `references/binary-protocol.md` | 跨语言线格式：抄现成格式、12 字节紧凑头对齐写法、字节级自检、reserved 复用、四层验证（含第三方页面 CDP 验证法） |
+| `references/wasapi-audio.md` | **WASAPI 音频采集实战**：COM 声明约束、回环链路、设备名读注册表、24 字节音频包头、静音/心跳、定时器精度、Web Audio 抖动缓冲、音画同步与验证顺序 |
 | `scripts/aardio_ide.py` | 命令行驱动 IDE：`find` / `open` / `run` / `cmd`，路径自动探测 |
 | `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库） |

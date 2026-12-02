@@ -478,3 +478,96 @@ var mag  = ..string.hex(..string.left(packet, 4), " ");     //✓ 或者整段�
 - `string.hex(s, " ")` 每个字节前都带分隔符（首字节前也有一个空格），比较前先 `string.trim`；
 - `s[[n]]` 取的是**字符**（可能多字节），取字节值必须走 `string.byte`。
 
+
+---
+
+## 20. `namespace` 里的常量，在「类内联方法体」里解析不到（拿到 null）
+
+同一个名字，在**文件级函数**里能用，在 `class X{ m = function(){…} }` 的**方法体里**就是 `null`：
+
+```
+{Attempt to}:perform arithmetic on
+{Kind}:self(namespace)
+{Name}:'WA_BUF_SILENT'
+{Type}:null
+```
+
+成因：文件级函数里的裸名是编译期 upvalue（能直接取到），而类方法体里的裸名走的是**动态全局查找**，
+在 `namespace wasapi` 块内会落到 `self(namespace)` 上，跨文件定义的命名空间成员并不在那张表里。
+
+```aardio
+namespace wasapi;
+
+var _open = function(me, opt){
+	var flow = WA_FLOW_CAPTURE;        //✓ 文件级函数：裸名可用
+};
+
+class capture{
+	read = function(){
+		var f = ..wasapi.WA_BUF_SILENT;   //✓ 类方法体：必须写 ..（根命名空间）
+	};
+}
+```
+
+配套的三条同类规则（都在本库踩过）：
+
+| 写法 | 结果 |
+| --- | --- |
+| `namespace wasapi;` 块内写 `wasapi.X` | `_get table {Name}:'wasapi' {Type}:null`（这个名字在块内是空的） |
+| 块内直接写 `pcall(...)` / `sleep(...)` | `{Attempt to}:call {Name}:'pcall' {Type}:null` → 写 `..pcall(` |
+| `var _open;` 之后又写 `var _open = function…` | 后者是**遮蔽**，ctor 里看到的还是 nil → `{Attempt to}:call {Name}:'_open' {Type}:null` |
+
+## 21. `raw.loadDll()` 返回 cdata，不能挂字段
+
+```aardio
+var ole32 = ..raw.loadDll("ole32.dll");
+ole32.CoTaskMemFree = ole32.api("CoTaskMemFree", "void(ptr p)");   //✗ 不支持此操作:_set table
+```
+
+DLL 句柄是 cdata，不是表。函数指针必须另存一个变量：
+
+```aardio
+var _ole32 = ..raw.loadDll("ole32.dll");
+var _coTaskMemFree = _ole32.api("CoTaskMemFree", "void(ptr p)");    //✓
+```
+
+## 22. `_PKEY_NAME` 这种「下划线 + 全大写」会被当成常量语法
+
+```aardio
+var _PKEY_NAME = "{a45c254e-…},14";
+```
+
+编译期就报（不是运行期）：
+
+```
+文件: …\capture.aardio 错误行号:#123
+预期:'<name>'
+靠近:'_PKEY_NAME<constant>'
+```
+
+`_小写` 开头（`_cellPtr`、`_regStr`）完全没问题，**只有 `_` + 全大写**会被词法层当成常量。
+命名统一用 `WA_` / `FS_` 之类的业务前缀即可。
+
+## 23. 测试脚本自己也会踩 `a : b` 的坑（假失败）
+
+```aardio
+if((bus.get("running") : true) == false){ stopped = true; }   //✗ 永远不会成立
+```
+
+`running=false` 时 `(false : true)` 按真值取默认 → 得到 `true`，条件恒假。
+表现是「库明明停了，测试一直判失败」，很容易误判成库的 bug（这次就是这样，白查了半天）。
+
+```aardio
+var rv = bus.get("running");
+if(rv === false){ stopped = true; }        //✓ 先取值，再显式比较
+```
+
+## 24. 审计「读到的值是 null」时的固定顺序
+
+这次 `WA_BUF_SILENT` 为 null，先后排除了「线程环境」「import 顺序」「常量没定义」三种猜测，
+最后才定位到「类方法体内的名字解析」。顺序建议固定为：
+
+1. 在**同一文件**的文件级函数里打印一次（能拿到 → 说明定义没问题）；
+2. 在**类方法体内**打印一次（拿不到 → 就是 §20）；
+3. 再怀疑线程：把同一段代码丢进 `thread.create(function(){ … })` 里跑一遍。
+   注意线程函数**不能有闭包**（见 §11），所以里面只能 `import` + 用参数。
