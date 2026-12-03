@@ -1,0 +1,5 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<project ver="10" name="StyledGuiSkeleton" libEmbed="true" ui="win" output="StyledGuiSkeleton.exe" CompanyName="YourName" FileDescription="美化界面骨架（标题栏/卡片/皮肤/图标/手工布局）" LegalCopyright="Copyright (C) 2026" ProductName="StyledGuiSkeleton" InternalName="StyledGuiSkeleton" FileVersion="1.0.0.0" ProductVersion="1.0.0.0" publishDir="/dist/" dstrip="false">
+	<file name="main.aardio" path="main.aardio" comment="main.aardio"/>
+	<folder name="tools" path="tools" embed="false"/>
+</project>

@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -16,6 +16,8 @@ aardio 是一门「小语法 + 直连 Win32」的桌面脚本语言：语法接�
 - 写新的 aardio 程序 / 给现有工程加功能；
 - **给一个已有的命令行工具做图形界面**（批量跑、选项持久化、实时日志、打包成单个 exe）——
   这是 aardio 最高频的用法，见 `references/cli-wrapper-gui.md`；
+- **把界面做好看 / 做整齐**（无边框标题栏、卡片、圆角按钮、字体图标；以及"文字发虚""控件重影"
+  "最大化后散架"这类排版问题），见 `references/gui-styling.md`；
 - 调用 Win32 API、COM 接口、要自己声明 struct 或 vtable；
 - 用 `wsock.tcp.simpleHttpServer` 做 HTTP 接口或推流；
 - 多线程、跨线程共享数据、线程里读文件；
@@ -142,7 +144,7 @@ aardio 只负责界面、批量、选项、日志、打包。完整流程见 `re
 | 4 | 工作线程**不能引用任何外部变量**（含同文件的文件级 `var`），工具函数写在 `_worker` 体内；**收尾段必须独立 `try` 并且一定发出完成通知**，否则界面按钮永久卡死 | §6，配界面 1 秒兜底定时器 |
 | 5 | 日志必须**攒批**再 `appendText`：逐行追加 2672ms，50 行攒一批 110ms（**快 21 倍**）；`limit` 管不住膨胀，**按行裁头是负优化（慢 1.5~2.2 倍）**，超限直接整体清空 | §8，`test/selftest_logbox.aardio` 实测 |
 | 6 | 选项配置（JSON）和批量目标列表（TXT）**必须分开存**：前者只由程序读写，后者用户会用记事本改 | §3.1 |
-| 7 | 每个控件都要显式写 `anchors`：**不写不是「位置固定」**，而是位置按比例放大、尺寸不变，窗口一拖大就四散错位。贴窗口边用 `right=1`/`bottom=1`，两列分栏用小数比例，再用 `winform.minmax()` 钉住最小尺寸（记得 `import win.ui.minmax`） | `gui-and-project.md` §1.1 |
+| 7 | 每个控件都要显式写 `anchors`：**不写不是「位置固定」**，而是位置按比例放大、尺寸不变，窗口一拖大就四散错位。贴窗口边用 `right=1`/`bottom=1`，两列分栏用小数比例，再用 `winform.minmax()` 钉住最小尺寸（记得 `import win.ui.minmax`）。**但「一组按钮 / 卡片内布局」不要用小数比例**（会被均匀拉散），改用 `preadjust` 手工重排，见 `gui-styling.md` §7 | `gui-and-project.md` §1.1 |
 
 工程固定拆成六件套，`assets/cli-gui-skeleton/` 是可直接复制的骨架：
 
@@ -160,6 +162,26 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 写 `run` 跑通真实目标 → 写线程 → **最后才画界面**。
 先画界面的代价是：等发现 CLI 会卡在交互提示上，布局全白做。
 
+## 第 7 步：窗口美化（标题栏 / 卡片 / 皮肤 / 字体 / 布局）
+
+完整手册见 `references/gui-styling.md`，可直接复制的可运行样板是
+`assets/styled-gui-skeleton/`（1000×760、50 个控件，已实测：字体 24/24 命中雅黑、
+常态与最大化坐标符合设计基准、三轮最大化/还原无重影）。**不看会返工的七条**：
+
+| # | 结论 | 依据 |
+| --- | --- | --- |
+| 1 | 无边框窗口只写 `border="none"` + `win.ui.simpleWindow(winform, 字号, 按钮宽, 按钮高, 标题栏高)`。它内部已调 `shadow`（阴影 + 拖边改大小）和 `minmax`，**不要再调一遍 shadow**；顶部 `top<48` 那块**不要放控件**（会盖住标题栏） | §1，源码 simpleWindow.aardio:14/152 |
+| 2 | `shell.skin()` 之后**最后**设 `shell.titlebar.argbColor`：`simpleWindow.skin()` 会拿关闭按钮的颜色覆盖标题色（:210），顺序写反标题就看不见 | §1.3 |
+| 3 | 卡片用 `bkplus`（无窗口，支持 `border={radius=10}`）；`button/checkbox/radiobutton` 全部换 `plus` + `notify=1`。复选框/单选的选中态靠 `checked={iconText='\uF046'}` 换字形，**点击与 radioGroup 互斥都是自动的**，不用写逻辑 | §3、§4 |
+| 4 | **`win.form` 的 `font` 不继承给子控件**。漏写 `font=` 的控件用系统默认 Segoe UI，中文走字体回退 → 看起来"发虚"且只有那一块发虚。每个控件都要写 `font=LOGFONT(h=-13;name='Microsoft YaHei UI')` | §6，实测 18 个控件漏写 |
+| 5 | 布局挂 **`winform.preadjust`**，不要挂 `onSize`/`adjust`：`onSize` 是 `adjust` 的别名，触发点在 `_.aardio:713`，**晚于** `redraw()`(:704)，移完控件没人擦旧位置 → 最大化/还原后重影 | §7.2、§7.5 |
+| 6 | 小数 `anchors` 是"父尺寸百分比"：设计 32px 的边距在 1920 宽下变 61px，一组本该 8px 间距的按钮被拉到 246px。**成组控件一律手工重排**（贴左/贴右/吃中间/均匀铺开四个算子），小数只用来表达"一条分界线" | §7.3 |
+| 7 | **`win.form` 的 `bgcolor` 是 COLORREF（BGR）**，写 `0x1E2A38` 画出来是 RGB(56,42,30)；`bkplus.bgcolor` 反而智能识别 6 位/8 位。改完用 `PIL.getpixel` 采一次标题栏像素 | §2.1，bkplus.aardio:31-36 |
+
+验证必须走四条（美化的问题肉眼基本发现不了）：`PrintWindow` 截图看形状、**枚举子窗口
+`WM_GETFONT` 看字体名**、`EnumChildWindows` 抓坐标比设计基准、连续 3 轮最大化/还原后逐像素比对。
+现成脚本：`assets/styled-gui-skeleton/tools/verify_layout.py`（`fonts` / `rects` / `shot` / `rounds`）。
+
 ## 错误速查
 
 | 报错 / 现象 | 根因 | 修法 |
@@ -175,7 +197,18 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 脚本一行日志都没写，IDE 进程直接消失 | 很可能是无限递归（典型：实例方法与静态成员同名，静态版覆盖后方法又调"自己"） | 实例方法换名（如 `getStats`）；本地复现时先怀疑爆栈，别怀疑环境 |
 | 传给 python/curl 的 `/xxx` 参数变成了 `C:/...` | Git Bash（MSYS）把以 `/` 开头的参数当本地路径转换，不是程序的问题 | `MSYS_NO_PATHCONV=1 cmd ...`，或在程序里补前导斜杠 |
 | `string.match` 匹配不到含 `:` `.` 的字符串 | 模式串里 `.` 是任意字符、**`:` 是多字节字符（中文）**，不是冒号/点 | 纯文本查找改用 `string.indexOf` + `left/right` |
-| 窗口最大化/拖大后控件四散错位、互相压住 | **不写 `anchors` 不是「位置固定」**，而是位置按 `scaleX/scaleY` 等比放大、尺寸不变 | 每个控件都显式给 `anchors`；贴边用 `right=1`/`bottom=1`；分栏用小数比例；见 `gui-and-project.md` §1.1 |
+| 窗口最大化/拖大后控件四散错位、互相压住 | **不写 `anchors` 不是「位置固定」**，而是位置按 `scaleX/scaleY` 等比放大、尺寸不变 | 简单界面：每个控件都给 `anchors`，贴边用 `right=1`/`bottom=1`；卡片/成组控件：改用 `preadjust` 手工重排，见 `gui-styling.md` §7 |
+| **只有某一块**文字发虚、模糊，旁边同类文字正常 | 那块控件漏写 `font=`，拿到系统默认 Segoe UI；它不含中文，走字体回退 | 逐控件补 `font=LOGFONT(h=-13;name='Microsoft YaHei UI')`；用 `WM_GETFONT` 枚举验证，见 `gui-styling.md` §6 |
+| 最大化→还原后文字/控件出现**重影**（同一行两份、错开几像素） | 布局挂在 `onSize`/`adjust`，触发点 `_.aardio:713` **晚于** `redraw()`(:704)，控件移走后旧位置没人重画 | 改挂 `winform.preadjust`（:697，redraw 之前），见 `gui-styling.md` §7.5 |
+| 最大化后**一组按钮被均匀拉开**、边距变宽（间距 8px 变 246px） | 小数 `anchors` 是"父尺寸百分比"，位置按比例放大而宽度不变 | 成组控件不要用小数，改 `preadjust` 手工重排（贴左/贴右/吃中间/均匀铺开），见 §7.4 |
+| 自绘标题栏的标题看不见 / 和按钮同色 | `titlebar.argbColor` 写在 `shell.skin()` 之前，被 skin 用关闭按钮的颜色覆盖 | 把 `argbColor` 挪到所有 `skin()` 之后 |
+| 窗口底色和设计稿不一致（深蓝写成深棕） | `win.form(bgcolor=)` 是 **COLORREF（BGR）**，`0x1E2A38` 实际是 RGB(56,42,30) | R/B 互换（`0x382A1E`）；改完用 `getpixel` 采点，见 `gui-styling.md` §2.1 |
+| 标题栏被自己的控件盖住 / 顶部一截画不出来 | 有句柄的控件放进了顶部 48px，或控件 `top<48` | 业务控件 `top>=48`；实在要压住标题栏用 `win.ui.simpleWindow3`（orphanWindow） |
+| 自动化点击 plus 按钮/复选框"没反应" | plus 不是 native button，**不响应 `BM_CLICK`** | 发 `WM_LBUTTONDOWN` + `WM_LBUTTONUP`，或 `SetCursorPos`+`mouse_event`，见 §4.5 |
+| 复选框/单选显示成实心方块或实心圆，像占位符 | 用了 `\uF0C8`(fa-square) / `\uF111`(fa-circle) 当未选中态 | 换空心字形 `\uF096` / `\uF10C`，选中态 `\uF046` / `\uF192`，见 §5.2 |
+| plus 悬停时圆角突然变方 | `border.hover` 只写了 `color`，漏了 `radius` | 每个状态的 `border` 都把 `radius` 写全 |
+| 字体图标的图标位置是空白/方框，但不报错 | 漏了 `import fonts.fontAwesome;`，`name='FontAwesome'` 回退成系统字体；或该码位不在字体里 | 补 import；用 fontTools 读 TTF cmap 确认码位存在，见 §5.3 |
+| 状态栏文字变了、颜色不跟着变（一直是上一次的颜色） | `static` 改 `color` 不触发重绘，`text` 的重绘用了旧颜色 | setter 里补 `winform.lblStatus.redraw();`，见 `gui-styling.md` §8 |
 | `winform.minmax` 报 `Attempt to call: null` | `minmax` 是 `win.ui.minmax` 混入到控件属性表的方法，没 import 就没有 | `import win.ui.minmax;` 后再 `winform.minmax(最小宽, 最小高)` |
 | 向右贴边的控件随窗口变大而「往内缩」 | 把 `right=0.016` 当成「右边距 16px」，实际是「父宽度的 1.6%」 | 固定像素边距只能写 `right=1`；小数是比例 |
 | `导入库失败,未找到扩展库: xxx` | ① 工程 `lib/` 下确实没有该目录；② 从 IDE 刚打开就抢跑运行，库索引还没建立 | 先确认 `lib/<name>/_.aardio` 存在；再延迟 1~2 秒重跑 |
@@ -219,6 +252,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
 | `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
+| `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、验证四件套 |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
@@ -227,3 +261,4 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | `scripts/aardio_ide.py` | 命令行驱动 IDE：`find` / `open` / `run` / `cmd`，路径自动探测 |
 | `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库） |
 | `assets/cli-gui-skeleton/` | **可直接复制的「CLI 套壳 GUI」骨架**，已实测跑通：批量列表 + 选项持久化 + 彩色日志 + 进度 + 停止 + 工作线程攒批 + 41 条自检。改 4 处即可接自己的 CLI |
+| `assets/styled-gui-skeleton/` | **可直接复制的「美化界面」骨架**，已实测跑通：无边框标题栏 + 三张圆角卡片 + 三套 plus 皮肤 + 复选/单选 + 进度 + 彩色日志 + `preadjust` 手工重排（50 个控件）。附 `tools/verify_layout.py`：截图 / 字体枚举 / 坐标打印 / 多轮最大化比对。改 DSG 与 preadjust 坐标即可 |
