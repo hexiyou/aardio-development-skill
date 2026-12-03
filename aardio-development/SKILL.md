@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -142,6 +142,7 @@ aardio 只负责界面、批量、选项、日志、打包。完整流程见 `re
 | 4 | 工作线程**不能引用任何外部变量**（含同文件的文件级 `var`），工具函数写在 `_worker` 体内；**收尾段必须独立 `try` 并且一定发出完成通知**，否则界面按钮永久卡死 | §6，配界面 1 秒兜底定时器 |
 | 5 | 日志必须**攒批**再 `appendText`：逐行追加 2672ms，50 行攒一批 110ms（**快 21 倍**）；`limit` 管不住膨胀，**按行裁头是负优化（慢 1.5~2.2 倍）**，超限直接整体清空 | §8，`test/selftest_logbox.aardio` 实测 |
 | 6 | 选项配置（JSON）和批量目标列表（TXT）**必须分开存**：前者只由程序读写，后者用户会用记事本改 | §3.1 |
+| 7 | 每个控件都要显式写 `anchors`：**不写不是「位置固定」**，而是位置按比例放大、尺寸不变，窗口一拖大就四散错位。贴窗口边用 `right=1`/`bottom=1`，两列分栏用小数比例，再用 `winform.minmax()` 钉住最小尺寸（记得 `import win.ui.minmax`） | `gui-and-project.md` §1.1 |
 
 工程固定拆成六件套，`assets/cli-gui-skeleton/` 是可直接复制的骨架：
 
@@ -174,6 +175,9 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 脚本一行日志都没写，IDE 进程直接消失 | 很可能是无限递归（典型：实例方法与静态成员同名，静态版覆盖后方法又调"自己"） | 实例方法换名（如 `getStats`）；本地复现时先怀疑爆栈，别怀疑环境 |
 | 传给 python/curl 的 `/xxx` 参数变成了 `C:/...` | Git Bash（MSYS）把以 `/` 开头的参数当本地路径转换，不是程序的问题 | `MSYS_NO_PATHCONV=1 cmd ...`，或在程序里补前导斜杠 |
 | `string.match` 匹配不到含 `:` `.` 的字符串 | 模式串里 `.` 是任意字符、**`:` 是多字节字符（中文）**，不是冒号/点 | 纯文本查找改用 `string.indexOf` + `left/right` |
+| 窗口最大化/拖大后控件四散错位、互相压住 | **不写 `anchors` 不是「位置固定」**，而是位置按 `scaleX/scaleY` 等比放大、尺寸不变 | 每个控件都显式给 `anchors`；贴边用 `right=1`/`bottom=1`；分栏用小数比例；见 `gui-and-project.md` §1.1 |
+| `winform.minmax` 报 `Attempt to call: null` | `minmax` 是 `win.ui.minmax` 混入到控件属性表的方法，没 import 就没有 | `import win.ui.minmax;` 后再 `winform.minmax(最小宽, 最小高)` |
+| 向右贴边的控件随窗口变大而「往内缩」 | 把 `right=0.016` 当成「右边距 16px」，实际是「父宽度的 1.6%」 | 固定像素边距只能写 `right=1`；小数是比例 |
 | `导入库失败,未找到扩展库: xxx` | ① 工程 `lib/` 下确实没有该目录；② 从 IDE 刚打开就抢跑运行，库索引还没建立 | 先确认 `lib/<name>/_.aardio` 存在；再延迟 1~2 秒重跑 |
 | `catch` 里 continue 报语法错 | 语言限制 | 用 if 反向判断跳过 |
 | 换成 `asyncHttpServer` 后界面卡死、其它路由全超时 | handler 跑在 **UI 线程的 fiber** 里，循环里 `sleep` 把消息循环停掉了（`sleep` 不处理消息） | 等待改 `..thread.delay(ms)`（界面线程自动走 `win.delay`） |
@@ -213,7 +217,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法 |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
 | `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
-| `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
+| `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
