@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、结构体尺寸错位、未找到扩展库、工作线程读不到文件、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、结构体尺寸错位、未找到扩展库、工作线程读不到文件、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -76,6 +76,9 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 | 12 | 界面线程里等待/轮询要用 `..thread.delay(ms)`（界面线程自动变 `win.delay`），**不要用 `sleep`** | `sleep` 不处理窗口消息，界面卡死；异步 HTTP 服务端下等于把整个服务循环停掉 |
 | 13 | `a ? b : c` 的**真分支禁止放 `0` / `false`**；`x : 默认值` 会吃掉显式传入的 `0` / `false` | 值被静默换成假分支/默认值（`true ? 0 : 1` == `1`），日志全对但数据错 |
 | 14 | 取单个字节必须 `string.byte(string.sub(s,i,i),1)`，不要 `string.byte(s,i)` | 大字符串 `stack overflow (string slice too long)`；放进别的函数参数里报 `base out of range` |
+| 15 | `try{ … return x … }` 里的 `return` 只结束 try 块，**不返回外层函数** | 函数「什么都没返回」，回调被记成失败；无任何异常日志 |
+| 16 | 双引号字符串**不解释** `\r\n`（`#"\r\n"==4`），要真 CRLF 必须用 `'\r\n'` | 断言恒假、HTTP 报文拼错；打印出来肉眼看是「一样的」 |
+| 17 | 函数实参位置不能写孤立的 `:`（会被当成具名参数），三元要写全 `? :` | 编译期语法错，**脚本零输出、不弹框、日志文件都不建** |
 
 ## 第 3 步：调用 Win32 / COM 的标准姿势
 
@@ -153,6 +156,14 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | COM 调用不报错也不返回，日志停在上一行 | 出参用了 `ptr &x` 自动出参，在「只有出参」的形状上会无声卡死 | 声明成 `ptr`，调用方自己 `raw.buffer(4)` 接结果；见 `references/win32-com.md` |
 | 音频流每隔一会儿丢包（约 10%） | `thread.delay(4)` 实际睡 15.6ms，跨过了 20ms 一换的音频包 | 启动时 `winmm.timeBeginPeriod(1)`；见 `references/wasapi-audio.md` §7 |
 | 收到的 HTTP 502，服务端日志却什么都没有 | 参数被 shell 改写（`/audio/stream` → `C:/…`），请求打到了系统代理 | 传整条 URL 或 `MSYS_NO_PATHCONV=1` |
+| 断言/比较「明明一样」却恒为假，解析结果全是垃圾 | 双引号写了 `"\r\n"`（4 字符），数据里是真 CRLF（2 字节） | 比长度 `#s` 而不是看内容；改用 `'\r\n'`；见 `language-pitfalls.md` §9 |
+| 回调返回 `null`、所有 `break` 都不生效，但没有任何异常 | `try{...return...}` 的 return 不返回外层函数 | 用标志位收尾，`return` 写到 try 外面；见 §7 |
+| 日志文件根本没被创建，IDE 也不停在出错行 | 实参位置有孤立 `:`（`f(a, b : c)`）导致编译失败 | 改 `f(a, b, c ? x : y)`；见 §18 末尾 |
+| 脚本跑起来了但窗口不显示、日志停在某一行 | `winform.show()` 之前抛异常，IDE 弹了 `#32770` 模态框把线程卡死 | 逐段打日志定位，用窗口枚举找到并关掉弹框；或用 `call(main,null)` 兜住 |
+| 多行文本塞进编辑框后挤成一行 | `edit` 控件只认 CRLF，源文本是 LF | 先 `toCrlf()` 归一化；见 `gui-and-project.md` §2 |
+| `winform.edtXxx` 是 null，后面一用就崩 | `add()` 传了匿名表而不是 `名字={cls=...}` | 改成具名形式；见 `gui-and-project.md` §1 |
+| 在 simpleHttpServer 上做子路由反代，chunked 上传的接口收不到 body | 框架只按 `Content-Length` 读请求体，chunked 直接丢且不报错 | 检测 `Transfer-Encoding` 回 411，或改用前置真代理；见 `http-threads.md` §13 |
+| 反代一接就整站卡死（连静态页都打不开） | worker 池默认只有 2 个线程，同步转发被慢后端占满 | 用 `connectTimeout` 给上游设超时；并发场景换 nginx / `httpproxy`；见 §13 |
 
 ## 资源索引
 
@@ -160,8 +171,8 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | --- | --- |
 | `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法 |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
-| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、流式推流、线程模型、thread.table 总线 |
-| `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件、.aproj 与嵌入资源、库索引与 intellisense |
+| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
+| `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件（含 edit 只认 CRLF、add 必须具名）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |

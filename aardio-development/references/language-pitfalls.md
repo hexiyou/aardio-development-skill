@@ -161,6 +161,39 @@ start = function(){
 ## 7. 异常与循环控制
 
 - **没有 `finally`**。清理逻辑要么写在 `catch` 里，要么用「先置标志再统一收尾」的写法。
+- **`try{ ... return x ... }` 里的 `return` 不会返回外层函数**。`try` 是独立作用域，
+  `return` 只结束 try 块本身；外层函数继续往下走，最后「什么都没返回」。
+  这一点在**回调里尤其致命**：`proxykit.core` 把 handler 的返回值当作成功标志，
+  于是每条连接都多记一次 error，但日志里看不到任何异常。
+
+```aardio
+serve = function(sock){
+	try{
+		while(true){
+			if(ioStopping()) return true;   //✗ 只是结束 try 块，函数继续往下
+		}
+	}
+	catch(e){ ... }
+	return true;
+};
+```
+
+```aardio
+serve = function(sock){
+	var done = false, errMsg = null;
+	try{
+		while(!done){
+			if(ioStopping()){ done = true; continue; }   //✓ 标志位收尾
+		}
+	}
+	catch(e){ errMsg = tostring(e); }
+	return errMsg === null, errMsg;                       //✓ return 只写在 try 外面
+};
+```
+
+排查特征：**函数「什么都没返回」，但没有任何异常日志**；或者回调里所有 `break`
+都变成了「继续跑」。先数一下 `return` 是不是写在 try 里。
+
 - `continue` / `break` **不能出现在 `catch` 块内**，会报语法错误。改成 if 反向判断：
 
 ```aardio
@@ -240,6 +273,58 @@ var port = ..string.trim(..string.right(addr, -sep - 1));
 **陷阱三：要纯文本查找就用 `string.indexOf`，不要硬写模式串。**
 解析 `ip:port`、`a=b`、`key=value` 这类配置，`indexOf` + `left/right` 比模式串稳得多。
 
+**陷阱四：双引号字符串不解释转义 —— `"\r\n"` 是 4 个字符，不是换行。**
+
+```aardio
+#"abc"          //3
+#"\r\n"         //4 ← 反斜杠、r、反斜杠、n
+#'\r\n'         //2 ← 单引号才解释转义，这才是真正的 CRLF
+```
+
+双引号只把 `\"` 和 `\\` 当作转义，其它反斜杠一律保留字面量；**单引号字符串才解释
+`\r \n \t \x..` 全套**。所以：
+
+- 拼 HTTP 报文、协议帧、要写文件的文本 → **一律用单引号定义 CRLF 常量**：
+
+```aardio
+var CRLF = '\r\n';                 //✓ 2 字节
+var head = "HTTP/1.1 200 OK" ++ CRLF ++ "Server: x" ++ CRLF ++ CRLF;
+```
+
+- 反过来，**模式串**（`string.find` / `match` / `replace` 的第 2 个参数）用双引号写
+  `"\r\n"` 反而是对的，因为那里 `\r\n` 是模式语法、由正则引擎解释。
+
+最隐蔽的后果是**比较永远不成立**：`string.right(head,4) == "\r\n\r\n"` 恒为 false
+（右边是 8 个字符），于是断言全红、解析全错，而打印出来肉眼看是「一样的」。
+排查方法：`tostring(#s)` 打长度，不要打内容。
+
+**陷阱五：`string.split` 对含转义/模式的 separator 不可靠。**
+
+```aardio
+string.split("a\r\nb\r\nc\r\n", "\r\n")    //实测切成 12 段（把 \ r \ n 四个字符都当分隔符）
+string.split("a\r\nb", '\r\n')              //实测一段都切不开
+```
+
+`string.split` 内部把 separator 当**模式串**处理，遇到 `\r\n` 这种既不是纯文本
+也不是合法单模式的东西，行为就没法预期。要按固定字节切分，自己写：
+
+```aardio
+// 只用 indexOf，不受模式语法影响
+var splitBy = function(s,sep){
+	var out = [], start = 1, len = #s, n = #sep;
+	while(start <= len){
+		var pos = ..string.indexOf(..string.slice(s,start,len), sep);
+		if(!pos){ ..table.push(out, ..string.slice(s,start,len)); break; }
+		..table.push(out, ..string.slice(s,start,start+pos-2));
+		start = start + pos - 1 + n;
+	}
+	return out;
+};
+```
+
+同理 `string.splitEx(s, "\r\n")` 在拆 HTTP 头时也会出其不意——要么传真正的
+两字节 CRLF，要么用自己的 `splitBy`。
+
 路径拼接用 `io.joinpath` 或统一正斜杠 `/`：aardio 的 `io.*` 都吃 `/`。
 
 ## 10. 32 位宿主带来的连锁影响
@@ -282,6 +367,25 @@ var hex = ..string.format("%08X", hr >>> 0);  //HRESULT 是负数，>>> 0 转无
 ```
 
 `>>>` 是无符号右移，常用来把负的 HRESULT 变回 0x887A0027 这种形态打印。
+
+**位运算符只有一套，别按 C/JS 的直觉填：**
+
+```aardio
+a & b      //按位与
+a | b      //按位或
+a ^ b      //按位异或  ← 不是 ~
+~a         //按位取反（一元）
+a << n     //左移
+a >> n     //算术右移
+a >>> n    //无符号右移（HRESULT 变回 0x887A0027 用它）
+```
+
+所以 WebSocket 掩码、CRC、flags 位标志统一写 `b ^ mask`。
+`math` 命名空间下**没有** `xor/band/bor`（`math.xor` 是 nil），
+`bit32` 库也不存在——不要 `try` 着找，直接用运算符。
+
+`::` 前缀的保留常量名（`::Kernel32`、`::User32`）**首字母必须大写**，
+写成 `::kernel32` 会被当成普通标识符而报 not found。
 
 ## 13. 库路径解析顺序
 
@@ -441,6 +545,21 @@ var ms = opt.timeoutMs : 3000;
 排查特征：**日志/统计全对，但某一个字段的值恰好等于默认值**。
 第一位怀疑对象就是这里；用 `tostring()` 打印前后值，或直接读出来比较。
 
+**附带后果：`:` 在「函数实参」位置会被解析成具名参数，直接编译失败。**
+
+```aardio
+foo(a, b : c)          //✗ 语法错误：预期 ',' 或 ')'，靠近 ':'
+foo(a, b, c ? 1 : 2)   //✓ 三元要写全，不能省成 a : b
+```
+
+这个错误的可怕之处是**没有任何输出**：脚本一个字都不写日志、不弹框、IDE 也不停在
+出错行，表现和「文件没被运行」一模一样。所以只要遇到「日志文件是空的 / 建都没建」，
+先检查最近改过的那一行里有没有孤立的 `:`，再怀疑运行链路。
+
+测试代码里最容易犯，例如断言想写「失败时附上备选信息」：
+`check("名字", cond, err : head)` —— 改成 `check("名字", cond, err ? err : head)` 或
+先 `var info = err; if(info===null) info = head;` 再传。
+
 ## 19. `string.byte(str, i)` 返回「从 i 开始的全部字节」，不是第 i 个字节
 
 它是个多返回值函数（本质是给 `for` 用的迭代式返回），只在「当单个值使用」时才碰巧正确。
@@ -571,3 +690,24 @@ if(rv === false){ stopped = true; }        //✓ 先取值，再显式比较
 2. 在**类方法体内**打印一次（拿不到 → 就是 §20）；
 3. 再怀疑线程：把同一段代码丢进 `thread.create(function(){ … })` 里跑一遍。
    注意线程函数**不能有闭包**（见 §11），所以里面只能 `import` + 用参数。
+
+## 25. 日志文件是空的：按这个顺序查，别猜
+
+「脚本一行日志都没写」有三种完全不同的原因，用下面的顺序能在 2 分钟内定位，
+不要一上来就怀疑 import 或环境。
+
+| 顺序 | 检查 | 判据 | 结论 |
+| --- | --- | --- | --- |
+| 1 | 日志文件**存在但为空**？ | `ls -la` 看 mtime 是否就是刚才 | 文件被创建过 → 脚本确实开始跑了，往后看 |
+| 2 | 文件**根本没被创建**？ | 目录里没有这个文件 | 脚本没执行到第一行 `string.save` → 编译期错误 |
+| 3 | 编译期错误最常见是什么 | 实参位置有孤立 `:`（§18 末尾）、`_` + 全大写常量名（§22）、`break` 在 catch 里（§7） | 改掉即可，IDE 不会停在出错行 |
+| 4 | 进程还在，窗口没出来 | 用窗口枚举工具看有没有 `#32770` 弹框 | 未捕获异常被 IDE 弹成模态框，**把脚本线程整个卡死**，必须 PostMessage 关掉 |
+| 5 | 进程直接消失 | 见 SKILL.md「脚本一行日志都没写，IDE 进程直接消失」 | 多半是爆栈（实例方法与静态成员同名） |
+
+推论（写自检脚本时照做）：
+
+- **第一条日志要在 import 之后立刻写**，并且带上能区分阶段的文本；
+- 每个阶段再加一条（`import ok` / `funcs defined` / `before show`），
+  这样「最后一条是哪句」就直接告诉你在哪一段断的；
+- 整个 `main()` 用 `call(main,null)` 包起来，把 `tostring(err)` 写进同一个日志——
+  否则错误只存在于那个会卡死线程的弹框里。

@@ -24,6 +24,11 @@ return win.loopMessage();
 ```
 
 - `/*DSG{{*/` 与 `/*}}*/` 是设计器的锚点，不要删；里面保持「一个控件一行/一段」，避免设计器解析失败。
+- `add(...)` 的参数**必须是「名字 = 属性表」的形式**，`cls` 小写。直接塞一张匿名表
+  （`add({cls="edit";...})`）**不报错**，但控件不会被创建，后面 `winform.edtXxx` 得到 null，
+  在别处一用就崩——这类「控件不存在」的问题先看 add 的写法。
+- `add` 之后要取引用的，全都要显式赋给局部变量，别指望自动生成：
+  `var edtLog = winform.edtLog;`（漏掉一个，插件的静态检查也发现不了）。
 - `anchors={left=1;top=1;right=1;bottom=1}` 才会随窗口缩放；不写就是固定位置。
 - `z` 决定叠放次序，必须唯一。
 - 以 `win.loopMessage()` 结尾把消息循环交给系统；**不要自己写 while 循环**。
@@ -37,6 +42,29 @@ return win.loopMessage();
 | `static` | `text`、`transparent` | — |
 | `listbox` | `items`、`vscroll` | `oncommand` |
 | `checkbox` | `checked` | `oncommand` |
+
+**`edit` 控件只认 CRLF**：把磁盘上的文本（通常是 LF）直接塞进 `edit.text`，
+整个内容会挤成一行，`\n` 全部失效。多行只读框（日志、配置预览）必须先归一化：
+
+```aardio
+var toCrlf = function(t){
+	if(!t) return "";
+	var out = [], start = 1, len = #t;
+	while(start <= len){
+		var pos = ..string.indexOf(..string.slice(t,start,len), '\n');
+		if(!pos){ ..table.push(out, ..string.slice(t,start,len)); break; }
+		var line = ..string.slice(t,start,start + pos - 2);
+		if(..string.right(line,1) == '\r') line = ..string.left(line,#line - 1);
+		..table.push(out, line);
+		start = start + pos;
+	}
+	return ..string.join(out, '\r\n');
+};
+```
+
+反向问题：从 `edit.text` 取出来的是 CRLF，写 JSON / 存文件前要 `string.replace(s, '\r\n', '\n')`，
+否则 `string.load` 回来又是 CRLF，反复切换会产生无意义的 diff。
+只读多行框记得 `readonly=1;multiline=1;vscroll=1`，否则用户能改、且没有滚动条。
 
 ```aardio
 winform.btnRun.oncommand = function(id, event){

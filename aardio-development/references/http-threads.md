@@ -93,6 +93,11 @@ elseif(#path > 11 and ..string.right(path, 11) == "main.aardio"){
 
 ## 4. 响应对象
 
+**先记住这个管道模型**：`simpleHttpServer` 每个 TCP 连接只处理**一个**请求，
+处理完就关；`response.open()` 里把 `Connection: close` **硬编码写死**
+（源码注释：「线线程服务端不支持 Keep-Alive」）。所以它做不了 HTTP/1.1 长连接复用，
+也没法在响应之后继续用这条连接——这是后面 §13「能不能挂反代」和能不能做 WebSocket 的根因。
+
 ```aardio
 response.contentType = "application/octet-stream";
 response.headers["Cache-Control"] = "no-store";
@@ -390,3 +395,204 @@ asyncHttpServer    3688 /  471 /    0 /  299 /    0 KB   ← 4 路被饿死
 | 界面程序顺带一个本地接口 + 单路预览 | `asyncHttpServer`（不额外开线程，和 GUI 同一消息循环） |
 | 需要 WebSocket / 单端口多种协议 | `asyncHttpServer` + `onUpgradeProtocol` |
 | 长连接数量不确定、要几百路 | 都不合适，换 WebSocket 或自管 socket |
+
+## 13. 在 simpleHttpServer 上给子路由挂反向代理：能做与不能做
+
+典型诉求：老工程已经用 `simpleHttpServer` 起了一个站点，现在想把 `/api/` 这一段
+交给另一个后端服务（Python/Go/Node），其余路由保持不变。
+
+### 13.1 先说结论：不要改库，包一层
+
+| 做法 | 可行性 | 结论 |
+| --- | --- | --- |
+| 改 `lib/wsock/tcp/simpleHttpServer.aardio` 源码 | 技术上能跑 | **绝对不要**。官方库在安装目录，换机器/升级 IDE 立刻被覆盖；它还是 `web.dav.server` 的基类，改了波及其它库 |
+| 在工程 `lib/` 下放一份同名副本覆盖（shadow） | 能生效（工程库优先于安装目录） | 也不建议。等于 1000 行 fork，官方一改就失同步 |
+| 在 `app` 回调最前面加前置拦截 | **推荐** | 零侵入，只加十几行判断；原路由一行不动 |
+| 继承或包装成 `xxxProxy` 类，内部仍调用 `server.run(app)` | **推荐**（要复用时） | 转发逻辑收进自己的 `lib/`，`main.aardio` 只多一行 |
+
+前置拦截的形态（`app` 的第一个参数是 **response**，不是 request）：
+
+```aardio
+server.run(
+	function(response, request, session){
+		if(..string.startsWith(request.pathInfo, "/api/", true)){
+			return apiProxy.handle(response, request);   // 处理完自己 close
+		}
+		// ↓ 以下原有逻辑一行不动
+		...
+	}
+)
+```
+
+### 13.2 这个库的硬约束（决定了能力边界）
+
+以下都是从源码读出来的，不是推测：
+
+| 事实 | 出处 | 后果 |
+| --- | --- | --- |
+| 一个 TCP 连接只处理一个请求，完了就关 | `run()` 里 `response.close(true)` 之后归还线程 | 没有 keep-alive，每个前端请求都要新建一条到后端的 TCP |
+| `Connection: close` 是硬编码 | `response.open()` 里 `owner.headers.Connection = "close"` | 无法协商长连接；也无法在响应后继续用这条连接 |
+| worker 线程数固定，默认 2 | `this.threadNum = 2` + `thread.works(threadNum, …)` | 同步转发时**一个慢后端就能吃掉一半容量**；两个慢请求 = 整站（含静态页）转圈 |
+| 请求体只按 `Content-Length` 读 | `postData()` 里 `socketClient.read(request.contentLength)` | **chunked 上传会静默丢 body**，不报错 |
+| `socketClient` 是 `run()` 的闭包私有变量 | 没有挂到 `request` / `response` 上 | 拿不到裸 socket → **做不了 WebSocket / 101 双向隧道** |
+| 响应头由框架统一写 | `response.open()` 先写 `Content-Type` 再遍历 `headers` | `Content-Type` 塞进 `headers` 会写**两遍**；`Connection`/`Date` 会被框架的写法盖掉 |
+| 重复头已被合并 | 解析时 `httpHeaders[lastHeaderKey] = h[2]` | 多个 `Cookie`、多个 `Accept` 只剩最后一个，转发是有损的 |
+| `request.pathInfo` 已被 URL 解码 | `inet.url.decode(environ.PATH_INFO)` | **不能直接拼进请求行**；中文/空格会变成非法请求。要用 `request.uri` 截原始路径 |
+
+对比一下：`asyncHttpServer` 有 `onUpgradeProtocol(client, request, response, session)`，
+**把裸 client 交出来了**，所以在它上面能做真正的 WebSocket 隧道。`simpleHttpServer` 没有这个口子。
+
+### 13.3 能力边界一览
+
+| 场景 | 能不能 |
+| --- | --- |
+| GET/POST + `Content-Length` 的 JSON/HTML 接口 | ✅ 可以 |
+| 响应是普通长度或 chunked（解块后转发） | ✅ 可以，但 chunked 只能「读一块写一块」，不能原样透传字节 |
+| 大文件下载（几百 MB） | ⚠️ 勉强，会长时间占住 worker |
+| 前端 chunked 上传（`Transfer-Encoding: chunked`） | ❌ 读不到 body，必须回 `411` |
+| SSE / 长轮询 / 流式响应 | ⚠️ 单向可以，但 worker 被钉住，只能撑极少量并发 |
+| WebSocket / `Upgrade: websocket` | ❌ 拿不到 socket，做不了 |
+| `Expect: 100-continue` | ❌ 框架不回应 100，客户端会白等 1 秒 |
+| 高 QPS（几十以上） | ❌ 无 keep-alive + 2 worker，TIME_WAIT 和排队都会炸 |
+
+### 13.4 真要写的话，这六件事一件都不能漏
+
+1. **连接和收发都要显式设超时**：`client.connect(ip,port)` **没有超时参数**，
+   后端不可达时会一直等到系统 SYN 重试耗尽（Winsock 默认十几到二十几秒，取决于系统设置），
+   直接把 worker 焊死。
+   用 `connectTimeout(ip, port, 3)`（单位是**秒**）+ `setTimeouts(5000, 10000)`（单位**毫秒**）。
+2. **chunked 请求体直接拒绝**，别装作能处理：`request.headers["transfer-encoding"]` 有值就回 411。
+3. **构造转发路径用 `request.uri` 而不是 `request.pathInfo`**：前者是原始未解码的。
+4. **`Content-Type` 走 `response.contentType` / `response.charset`**，不要塞 `headers`；
+   `Content-Length`、`Connection`、`Date` 也不要透传（框架会自己写）。
+5. **响应体用 `readBuffer` + `response.writeBuffer` 流式搬**，不要 `read(len)`——
+   `read(len)` 内部是 `do{ recv }while(len)`，**会一直阻塞到读满 len 字节或对端关闭**；
+   SSE、chunked 边收边发、大文件慢网络都会长时间拿不到数据，worker 就这么被钉住。
+6. **`response.close()` 不要包在 `try` 里**：它靠抛 `error(null)` 解栈，catch 到的是 `"null"`。
+
+骨架（只保留要点，按自己工程补细节）：
+
+```aardio
+import wsock.tcp.client;
+var CRLF = '\r\n';
+
+var proxyPass = function(response, request, upHost, upPort, prefix){
+	var hdrs = request.headers;
+
+	// 1. chunked 请求体读不了，明确拒绝（静默丢 body 比报错更糟）
+	//    判 null 而不是判真值：空串在 aardio 里是真
+	if(hdrs["transfer-encoding"] !== null){
+		response.status = "411 Length Required";
+		response.write("chunked request body is not supported");
+		response.close();
+		return;
+	}
+
+	// 2. 带超时连上游（connect 无超时参数，必须用 connectTimeout）
+	var c = ..wsock.tcp.client();
+	if(!c.connectTimeout(upHost, upPort, 3)){
+		c.close();
+		response.errorStatus(502, "upstream unreachable");
+		return;
+	}
+	c.setTimeouts(5000, 10000);
+
+	// 3. 用 request.uri 截原始路径（pathInfo 已解码，含中文会拼出非法请求行）
+	var uri = request.uri;
+	var q = ..string.indexOf(uri, "?");
+	var rawPath = q ? ..string.left(uri, q - 1) : uri;
+	var target = ..string.slice(rawPath, #prefix + 1, #rawPath);
+	if(!#target) target = "/";
+	if(q) target = target ++ ..string.slice(uri, q, #uri);
+
+	var lines = { request.method ++ " " ++ target ++ " " ++ request.protocol };
+	..table.push(lines, "Host: " ++ upHost ++ ":" ++ upPort);
+	..table.push(lines, "X-Forwarded-For: " ++ request.remoteAddr);
+	..table.push(lines, "X-Forwarded-Proto: " ++ request.scheme);
+	if(request.host) ..table.push(lines, "X-Forwarded-Host: " ++ request.host);
+
+	for(k, v in hdrs){
+		if(type(k) != "string") continue;              // 数字下标是 {name;value} 对，跳过
+		if(k == "host" or k == "connection" or k == "keep-alive"
+			or k == "transfer-encoding" or k == "content-length") continue;
+		..table.push(lines, k ++ ": " ++ v);           // 键已是小写，HTTP 头大小写不敏感
+	}
+
+	var body = request.postData();                     // 只有 Content-Length 时才有值
+	if(body) ..table.push(lines, "Content-Length: " ++ #body);
+
+	if(!c.write(..string.join(lines, CRLF) ++ CRLF ++ CRLF)){ c.close(); response.errorStatus(502); return; }
+	if(body) c.write(body);
+
+	// 4. 读上游响应头（readTo 的返回值不含结束串，且逐字节读，只适合头部）
+	var head = c.readTo(CRLF ++ CRLF);
+	if(!head){ c.close(); response.errorStatus(502, "no response head"); return; }
+
+	var headLines = ..string.splitEx(head, CRLF);       // 注意：这里必须是 2 字节的真 CRLF
+	var sp = ..string.indexOf(headLines[1], " ");
+	response.status = sp ? ..string.slice(headLines[1], sp + 1) : "502 Bad Gateway";
+
+	var clen;
+	for(i=2; #headLines; 1){
+		var line = headLines[i];
+		var sep = ..string.indexOf(line, ":");
+		if(!sep) continue;
+		var name  = ..string.trim(..string.left(line, sep - 1));
+		var value = ..string.trim(..string.slice(line, sep + 1, #line));
+		var lower = ..string.lower(name);
+
+		if(lower == "content-type"){
+			// 走 contentType/charset：塞进 headers 会被框架写两遍
+			var semi = ..string.indexOf(value, ";");
+			response.contentType = semi ? ..string.trim(..string.left(value, semi - 1)) : value;
+			var cs = ..string.match(value, "charset=([^;]+)");
+			response.charset = cs ? ..string.trim(cs) : "";
+			continue;
+		}
+		if(lower == "content-length"){ clen = ..tonumber(value); continue; }   // 自己按 clen 搬
+		if(lower == "connection" or lower == "transfer-encoding" or lower == "date") continue;
+		// 其余头照抄。同名多条合成表，框架遍历 headers 时会把表值逐条写成同名头
+		if(response.headers[name] === null) response.headers[name] = value;
+		elseif(type(response.headers[name]) == "table") ..table.push(response.headers[name], value);
+		else response.headers[name] = { response.headers[name]; value };
+	}
+
+	// 5. 流式搬 body：read(len) 会一直阻塞到读满，必须用 readBuffer
+	//    注意区分「有长度(含 0)」和「没长度」：clen 为 0 时不能进无长度分支，否则会空等
+	var buf = ..raw.buffer(65536);
+	if(clen !== null){
+		var left = clen;
+		while(left > 0){
+			var n = c.readBuffer(buf, ..math.min(left, 65536));
+			if(!n) break;
+			if(!response.writeBuffer(buf, n)) break;   // 返回 false = 客户端已断
+			left = left - n;
+		}
+	}
+	else{
+		// 无 Content-Length（chunked 或 EOF 分帧）：搬到对端关闭为止
+		while(true){
+			var n = c.readBuffer(buf, 65536);
+			if(!n) break;
+			if(!response.writeBuffer(buf, n)) break;
+		}
+	}
+
+	c.close();
+	response.close();                                  // 别包 try：它靠抛 error(null) 解栈
+};
+```
+
+### 13.5 什么时候不要这么干
+
+出现下面任意一条，就别在这个库上叠转发了，把这一段前置给一个真正的代理：
+
+- 需要 WebSocket、SSE 多路、chunked 上传；
+- 并发超过个位数（2 个 worker 是硬顶）；
+- 需要 keep-alive、连接池、重试、熔断；
+- 需要精确透传响应头（多 `Set-Cookie`、`Content-Encoding`、`Vary`）；
+- 只是想「一个端口分流」——这本来就是 **nginx / 本仓库 `httpproxy`** 的活，
+  在前面加一层比在应用里改十行更省事，而且不动老代码。
+
+一句话：**`simpleHttpServer` 是「管道式」的网页服务端，不是代理服务器**。
+它的 `app` 钩子可以用来做「一次性单向 HTTP 转发」，但不能把它变成网关。
