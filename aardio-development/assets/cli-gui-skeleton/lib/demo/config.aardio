@@ -1,0 +1,133 @@
+//lib/demo/config.aardio —— GUI 选项的持久化（config.json）
+//
+//设计要点（这三条都是踩过的坑，别简化）：
+//   1. 读配置永远"宽容"：文件缺失 / 损坏 / 字段类型不对，都退回默认值，绝不抛错；
+//   2. 数值一律夹到 CLI 真正接受的范围内（范围要**实测**，不能猜，否则用户会撞"参数错误"）；
+//   3. 批量目标的列表**不在这里**，它单独存 list.txt（见 targets.aardio）。
+
+import web.json;
+import demo.util;
+
+namespace demo.config;
+
+var FILE_NAME = "config.json";
+
+//与 CLI 的默认值保持一致；新增字段直接加在这里，老配置文件自然兼容
+var DEFAULTS = {
+	mode = "single";
+	outputDir = "";
+	timeout = 30;
+	retry = 3;
+	verbose = false;
+	perItemDir = false;
+	cliPath = "";
+	codepage = 65001;      //子进程输出编码：65001=UTF-8，936=GBK
+};
+
+//CLI 接受的范围：{最小, 最大}。★这些必须实测得出
+var RANGES = {
+	timeout = {5; 3600};
+	retry = {0; 10};
+};
+
+var _num, _boolOf, _normalize;
+
+defaultPath = function(){
+	return ..demo.util.join(..demo.util.appDir(), FILE_NAME);
+};
+
+//返回一份独立副本，调用方改不坏模板
+defaults = function(){
+	var t = {};
+	for(k,v in DEFAULTS){ t[k] = v }
+	return t;
+};
+
+ranges = function(){
+	return RANGES;
+};
+
+//读配置；返回 配置表,提示（提示可能为 null）
+load = function(filePath){
+	if(!filePath) filePath = defaultPath();
+	var cfg = defaults();
+	var note = null;
+	var text = ..demo.util.readText(filePath);
+	if(text && #..string.trim(text)){
+		var parsed;
+		var okParse = true;
+		try{ parsed = ..web.json.parse(text) }
+		catch(e){ okParse = false }
+		if(!okParse){
+			note = "配置文件语法有误，已忽略并使用默认选项";
+		}
+		elseif(type(parsed) == "table"){
+			//逐字段覆盖：缺的用默认、多的忽略
+			for(k in cfg){
+				var v = parsed[k];
+				if(v !== null) cfg[k] = v;
+			}
+			return _normalize(cfg), note;
+		}
+	}
+	return _normalize(cfg), note;
+};
+
+save = function(filePath, cfg){
+	if(!filePath) filePath = defaultPath();
+	//保存可能失败（程序被放在只读目录），调用方必须 try
+	return ..web.json.save(filePath, cfg, true, false);
+};
+
+//--------------------------------------------------------------------------
+// 内部
+//--------------------------------------------------------------------------
+_num = function(v, dflt, lo, hi){
+	var n = ..tonumber(v);
+	if(n === null) n = dflt;
+	n = ..math.floor(n);
+	if(n < lo) n = lo;
+	if(n > hi) n = hi;
+	return n;
+};
+
+//手写成 "true" / "1" / "yes" 也要认
+_boolOf = function(v, dflt){
+	if(v === true || v === 1) return true;
+	if(v === false || v === 0) return false;
+	var s = ..string.lower(..string.trim(tostring(v)));
+	if(s == "true" || s == "1" || s == "yes") return true;
+	if(s == "false" || s == "0" || s == "no") return false;
+	return dflt;
+};
+
+_normalize = function(cfg){
+	if(..string.lower(..string.trim(tostring(cfg.mode))) == "full") cfg.mode = "full";
+	else cfg.mode = "single";
+
+	if(type(cfg.outputDir) != "string") cfg.outputDir = "";
+	if(type(cfg.cliPath) != "string") cfg.cliPath = "";
+	cfg.outputDir = ..string.trim(cfg.outputDir);
+	cfg.cliPath = ..string.trim(cfg.cliPath);
+
+	cfg.timeout = _num(cfg.timeout, 30, RANGES.timeout[1], RANGES.timeout[2]);
+	cfg.retry   = _num(cfg.retry,    3, RANGES.retry[1],   RANGES.retry[2]);
+
+	cfg.verbose    = _boolOf(cfg.verbose,    false);
+	cfg.perItemDir = _boolOf(cfg.perItemDir, false);
+
+	//只允许这几种编码；写错就退回 UTF-8（见 cli.aardio 顶部实测记录）
+	cfg.codepage = _num(cfg.codepage, 65001, 0, 65535);
+	if(cfg.codepage != 936 && cfg.codepage != 65001 && cfg.codepage != 0) cfg.codepage = 65001;
+
+	return cfg;
+};
+
+/**intellisense()
+demo.config = GUI 选项配置（config.json）读写。
+demo.config.defaultPath() = 默认配置文件路径（程序目录\config.json）。
+demo.config.defaults() = 默认选项表副本。
+demo.config.ranges() = 各数值项 CLI 接受的范围。
+demo.config.load(.(路径) = 读配置，宽容处理损坏文件，返回 配置表,提示。
+demo.config.save(.(路径,配置表) = 写配置（带缩进、不转义中文）。
+end intellisense**/

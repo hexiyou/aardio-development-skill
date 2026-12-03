@@ -1,0 +1,101 @@
+//lib/demo/targets.aardio —— 批量目标列表（list.txt）读写与校验
+//
+//为什么和 config.json 分开存（这条别改）：
+//   config.json 只由程序读写；list.txt 用户会用记事本改。
+//   混在一起的后果是：用户改列表时把 JSON 改坏，程序启动就丢全部选项；
+//   或者程序写 JSON 时把用户的注释和空行吃掉。
+//
+//文件名约定：用户能改的文本叫 list.txt，内部标识用 targets（避开内置库名 list）。
+
+import demo.util;
+
+namespace demo.targets;
+
+var FILE_NAME = "list.txt";
+
+var DEFAULT_TEXT = '# 每行一个目标，# 开头的行和空行会被忽略\r\n'
+	++ '# 可以直接用记事本编辑本文件，改完在程序里点「重新载入」\r\n'
+	++ 'example.com\r\n';
+
+defaultPath = function(){
+	return ..demo.util.join(..demo.util.appDir(), FILE_NAME);
+};
+
+//文本 -> 数组（保留用户原始写法）
+parse = function(text){
+	var out = {};
+	if(!text) return out;
+	//★先把函数结果赋给局部变量： aardio 的 for-in 遇到"函数调用结果"会当迭代器去调用，
+	//  直接 for(k,v in f()) 会报 Attempt to call: table
+	var lines = ..demo.util.splitLines(text);
+	for(i=1; #lines; 1){
+		var line = ..string.trim(tostring(lines[i]));
+		if(#line == 0) continue;
+		if(..string.left(line,1) == "#") continue;
+		if(..string.left(line,1) == ";") continue;
+		..table.push(out, line);
+	}
+	return out;
+};
+
+//数组 -> 文本（CRLF，方便记事本）
+toText = function(arr){
+	var lines = {};
+	lines[1] = "# 每行一个目标，# 开头的行和空行会被忽略";
+	lines[2] = "# 可以直接用记事本编辑本文件，改完在程序里点「重新载入」";
+	if(arr){
+		for(i=1; #arr; 1){ ..table.push(lines, tostring(arr[i])) }
+	}
+	return ..string.join(lines, '\r\n') ++ '\r\n';
+};
+
+load = function(filePath){
+	if(!filePath) filePath = defaultPath();
+	return parse(..demo.util.readText(filePath));
+};
+
+save = function(filePath, arr){
+	if(!filePath) filePath = defaultPath();
+	return ..demo.util.writeText(filePath, toText(arr));
+};
+
+//首次运行：没有文件就写一份带示例的模板，返回是否新建
+ensureFile = function(filePath){
+	if(!filePath) filePath = defaultPath();
+	if(..demo.util.exists(filePath)) return false;
+	..demo.util.writeText(filePath, DEFAULT_TEXT);
+	return true;
+};
+
+//粗校验：返回 可用项数组, 无效项数组（每项 {index; text; reason}）
+//
+//★这一段必须按你的 CLI 改写。默认只挡掉"明显不可能是目标"的行，
+//  宁可放过、让 CLI 自己去报错，也不要在这里误杀合法输入。
+validate = function(arr){
+	var good = {};
+	var bad = {};
+	for(i=1; #arr; 1){
+		var raw = arr[i];
+		var s = ..string.trim(tostring(raw));
+		var reason = null;
+		if(#s == 0) reason = "空行";
+		elseif(#s < 2) reason = "太短";
+		elseif(..string.indexOf(s, " ") !== null) reason = "含空格";
+		elseif(..string.indexOf(s, "\t") !== null) reason = "含制表符";
+
+		if(reason) ..table.push(bad, {index = i; text = raw; reason = reason});
+		else ..table.push(good, s);
+	}
+	return good, bad;
+};
+
+/**intellisense()
+demo.targets = 批量目标列表（list.txt）读写。
+demo.targets.defaultPath() = 默认列表路径（程序目录\list.txt）。
+demo.targets.parse(.(文本) = 文本转数组，忽略空行与 # 注释。
+demo.targets.toText(.(数组) = 数组转文本（CRLF + 头部注释）。
+demo.targets.load(.(路径) = 读列表。
+demo.targets.save(.(路径,数组) = 写列表。
+demo.targets.ensureFile(.(路径) = 文件不存在时写入示例模板，返回是否新建。
+demo.targets.validate(.(数组) = 返回 可用项数组, 无效项数组。
+end intellisense**/

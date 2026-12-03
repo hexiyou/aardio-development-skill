@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、结构体尺寸错位、未找到扩展库、工作线程读不到文件、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -14,6 +14,8 @@ aardio 是一门「小语法 + 直连 Win32」的桌面脚本语言：语法接�
 ## 何时使用
 
 - 写新的 aardio 程序 / 给现有工程加功能；
+- **给一个已有的命令行工具做图形界面**（批量跑、选项持久化、实时日志、打包成单个 exe）——
+  这是 aardio 最高频的用法，见 `references/cli-wrapper-gui.md`；
 - 调用 Win32 API、COM 接口、要自己声明 struct 或 vtable；
 - 用 `wsock.tcp.simpleHttpServer` 做 HTTP 接口或推流；
 - 多线程、跨线程共享数据、线程里读文件；
@@ -62,7 +64,7 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 
 | # | 规则 | 违反后的现象 |
 | --- | --- | --- |
-| 1 | `import a.b` 要求 `b.aardio` 里存在 **class b** | `namespace not found!` |
+| 1 | `import a.b` 要求 `b.aardio` 里有 **`namespace` 声明**，且它的值 + class 名正好等于 `a.b`：平铺函数写 `namespace a.b;`，有 class 时写 `namespace a;` + `class b` | `namespace not found!` / `Attempt to call: table` |
 | 2 | 库文件用平铺 `namespace dxgi;`，**不要** `namespace dxgi{ ... }` | 常量静默丢失 / namespace not found |
 | 3 | `ctor` 必须是类里**第一个**成员，且**不能**调 `this.方法()` | ctor 里拿到 null，报调用失败 |
 | 4 | ctor 要走的逻辑写成文件级 `var _fn = function(me,...)`，类方法只做一行转发 | 同 3 |
@@ -126,6 +128,37 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 
 详见 `references/http-threads.md` 与 `references/gui-and-project.md`。
 
+## 第 6 步：给 CLI 工具套 GUI（最高频场景）
+
+aardio 不能跨平台，所以它最高频的用法就是**当"壳"**：真正的活交给一个现成的命令行工具，
+aardio 只负责界面、批量、选项、日志、打包。完整流程见 `references/cli-wrapper-gui.md`，
+这里只列**不看会返工**的六条：
+
+| # | 结论 | 依据 |
+| --- | --- | --- |
+| 1 | **32 位宿主可以 `CreateProcess` 64 位 CLI 并读它的管道**，不受位数影响；唯一不行的是 `LoadLibrary` 64 位 DLL | §2，附 PE 头断言代码 |
+| 2 | 动手前先写**探针脚本**查编码 / 行尾 / 退出码 / 交互提示，别靠肉眼看终端 | §1，看不出 `\r` 和编码 |
+| 3 | `p.codepage = 65001`（或 936）；`p.read()` 吃 `\n` **留 `\r`**，每行都要 `stripEol`；循环里要 `peekErr(0)` 否则 stderr 灌满会把子进程憋死 | §4 |
+| 4 | 工作线程**不能引用任何外部变量**（含同文件的文件级 `var`），工具函数写在 `_worker` 体内；**收尾段必须独立 `try` 并且一定发出完成通知**，否则界面按钮永久卡死 | §6，配界面 1 秒兜底定时器 |
+| 5 | 日志必须**攒批**再 `appendText`：逐行追加 2672ms，50 行攒一批 110ms（**快 21 倍**）；`limit` 管不住膨胀，**按行裁头是负优化（慢 1.5~2.2 倍）**，超限直接整体清空 | §8，`test/selftest_logbox.aardio` 实测 |
+| 6 | 选项配置（JSON）和批量目标列表（TXT）**必须分开存**：前者只由程序读写，后者用户会用记事本改 | §3.1 |
+
+工程固定拆成六件套，`assets/cli-gui-skeleton/` 是可直接复制的骨架：
+
+```
+main.aardio              只有界面 + 事件转发
+lib/<cli>/_.aardio       索引：import 五个子模块 + namespace <cli>;
+lib/<cli>/util.aardio    路径/文本/URL（不碰界面）
+lib/<cli>/config.aardio  选项默认值/范围/JSON 读写
+lib/<cli>/targets.aardio 批量目标 TXT 读写与逐行校验
+lib/<cli>/cli.aardio     参数构造 + popen 运行 + 输出分级
+lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
+```
+
+**开工顺序不能颠倒**：先把 CLI 摸透 → 写 `buildArgs` 并用自检断言精确参数 →
+写 `run` 跑通真实目标 → 写线程 → **最后才画界面**。
+先画界面的代价是：等发现 CLI 会卡在交互提示上，布局全白做。
+
 ## 错误速查
 
 | 报错 / 现象 | 根因 | 修法 |
@@ -164,6 +197,14 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | `winform.edtXxx` 是 null，后面一用就崩 | `add()` 传了匿名表而不是 `名字={cls=...}` | 改成具名形式；见 `gui-and-project.md` §1 |
 | 在 simpleHttpServer 上做子路由反代，chunked 上传的接口收不到 body | 框架只按 `Content-Length` 读请求体，chunked 直接丢且不报错 | 检测 `Transfer-Encoding` 回 411，或改用前置真代理；见 `http-threads.md` §13 |
 | 反代一接就整站卡死（连静态页都打不开） | worker 池默认只有 2 个线程，同步转发被慢后端占满 | 用 `connectTimeout` 给上游设超时；并发场景换 nginx / `httpproxy`；见 §13 |
+| `Attempt to call: table`（报在 `xxx = 库.类()` 这行） | 库文件里写了 `namespace a.b;` + `class b`，类名变成 `a.b.b` | `namespace` 只写父命名空间，见 `language-pitfalls.md` §26 |
+| 工作线程跑完，日志停在半截，按钮永久卡死 | 线程里调了文件级 `var`（null），偏偏报在收尾段 → `wcDone` 永远发不出 | 工具函数写进 `_worker` 体内；收尾独立 `try` 且 `wcDone` 也 `try`；界面加 1 秒兜底定时器；见 §27 |
+| `'SendMessage' Bad argument @3 {Expected}:pointer {Got}:number` | `::SendMessage` 的形参按 pointer 声明 | 传数值改用 `::SendMessageInt`；见 §29 |
+| `'tostring' Bad argument @2 {Expected}:number {Got}:table` | 包了 raw API 的库函数多返回一个结构体（如 `richedit.getLength()`） | 先赋值再使用，别嵌套；见 §30 |
+| `for(k,v in string.split(s,"\n"))` 报 `Attempt to call: table` | `string.split` 返回表，for-in 会把它当迭代器调用 | 先赋局部变量，再用 `for(i=1;#t;1)`；见 §28 |
+| 日志框只显示一部分内容 / 越跑越卡 | `appendText` 次数太多（逐行追加比攒批慢 20 倍）；或文本无限膨胀 | 同色行合并成一次 `appendText`；超限整体清空；见 `cli-wrapper-gui.md` §8 |
+| 界面日志只有开场白、进度不动，但**日志文件内容是完整的** | 工作线程 `post` 了消息但界面没订阅：漏了 `cmd.wcLog = wcLog` 那几行 | 补 `thread.command(winform)` + 三个赋值，且要在起线程之前；见 `cli-wrapper-gui.md` §7.1.1 |
+| 子进程输出中文变 `��ʼ����` | `p.codepage` 和 CLI 实际输出编码不匹配（语义是"子进程输出是什么编码"） | UTF-8 用 65001、GBK 用 936、跟随系统用 0；实测对照见 §4.0 |
 
 ## 资源索引
 
@@ -172,7 +213,8 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法 |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
 | `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
-| `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件（含 edit 只认 CRLF、add 必须具名）、.aproj 与嵌入资源、库索引与 intellisense |
+| `references/gui-and-project.md` | win.form / DSG 设计器块、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
+| `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
@@ -180,3 +222,4 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 | `references/wasapi-audio.md` | **WASAPI 音频采集实战**：COM 声明约束、回环链路、设备名读注册表、24 字节音频包头、静音/心跳、定时器精度、Web Audio 抖动缓冲、音画同步与验证顺序 |
 | `scripts/aardio_ide.py` | 命令行驱动 IDE：`find` / `open` / `run` / `cmd`，路径自动探测 |
 | `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库） |
+| `assets/cli-gui-skeleton/` | **可直接复制的「CLI 套壳 GUI」骨架**，已实测跑通：批量列表 + 选项持久化 + 彩色日志 + 进度 + 停止 + 工作线程攒批 + 41 条自检。改 4 处即可接自己的 CLI |

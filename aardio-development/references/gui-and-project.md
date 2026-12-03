@@ -87,7 +87,7 @@ winform.onClose = function(hwnd, message, wParam, lParam){
 
 ## 3. 日志面板（最简单的调试手段）
 
-没有控制台时，`listbox` 就是日志窗口：
+最简单的做法是 `listbox`，适合"几十行、不需要颜色"的调试日志：
 
 ```aardio
 var logLine = function(msg){
@@ -98,8 +98,40 @@ var logLine = function(msg){
 ```
 
 - 永远用 `tostring(msg)` 包一层，错误对象也能打；
-- 多行错误压成一行再进状态栏：`string.split(s, '\n')` 取第一个非空行；
+- 多行错误压成一行再进状态栏：先按行拆（别用 `string.split`，见 `language-pitfalls.md` §28），取第一个非空行；
 - 定时刷新状态栏用 `winform.setInterval(fn, 1000)`，**不要在界面线程 sleep 轮询**。
+
+### 3.1 要彩色 / 要上千行：换 `richedit` + 三条硬结论
+
+`listbox` 上限低、不能上色。日志量大或要分级着色（错误红、成功绿）时用 `richedit`。
+实测结论（`test/selftest_logbox.aardio`，2000 行 × 106 字符）：
+
+| 结论 | 数据 | 该怎么做 |
+| --- | --- | --- |
+| **追加次数才是性能开关** | 逐行 `appendText` 2672ms；50 行攒一批 110ms（**快 21 倍**） | 把连续同色的行用 `string.join(parts,'\r\n')` 合成一次 `appendText` |
+| **`limit` 管不住膨胀** | 新建 richedit 的 `EM_GETLIMITTEXT` 只有 32767，但 `appendText` 走 `EM_REPLACESEL` 不受约束（实测灌到 21.4 万字符仍在增长） | 别指望 `limit` 防截断；自己记字符数 |
+| **按行裁头是负优化** | 删头部比不删慢 **1.5~2.2 倍**（要重排整段） | 超长会话直接 `text = ""` 整体清空（O(1)），写一行"完整日志见文件" |
+
+三个必须记住的细节：
+
+```aardio
+//① appendText 只移动插入点，不滚动视图 → 只读框会停住不动
+winform.logBox.setSel(-1);
+winform.logBox.scroll(7/*_SB_BOTTOM*/);
+
+//② 追加前若有选区会留下高亮 → 追加完清掉选区
+winform.logBox.setSel(-1);
+
+//③ 清空日志时自己的计数器要一起归零，否则下次追加立刻误判超限
+winform.logBox.text = "";
+logChars = 0;
+```
+
+另外 `richedit.getLength()` **返回两个值**（第二个是内部结构体），
+别写成 `tostring(c.getLength())`，见 `language-pitfalls.md` §30。
+`richedit` 的 `getLength()` 把换行算 **1** 个字符（`edit` 算 2）。
+
+完整落地写法（含颜色映射、批量合并、上限兜底）见 `cli-wrapper-gui.md` §8。
 
 ## 4. 定时器与线程的边界
 

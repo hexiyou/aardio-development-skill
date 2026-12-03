@@ -1,0 +1,113 @@
+//lib/demo/util.aardio —— 无状态工具：路径 / 文件 / 文本 / 时间
+//
+//【改名清单】把 lib/demo/ 整个目录改成 lib/<你的库名>/，然后全文替换 demo → <你的库名>。
+//写法说明：子模块用 `import <完整路径>` 引入依赖，本文件用 `namespace <完整路径>;`，
+//函数平铺在命名空间里（不需要 class，因为没有实例状态）。
+//runner 那种需要实例状态的才用 class，见 runner.aardio。
+
+import fsys;
+
+namespace demo.util;
+
+//应用程序基准目录：IDE 里是工程目录，发布后是 exe 目录，末尾带反斜杠。
+//config.json / list.txt / logs / output 都放这里，实现"绿色便携"。
+appDir = function(){
+	return ..io.fullpath("\");
+};
+
+join = function(dir, name){
+	dir = ..string.trim(tostring(dir));
+	if(#dir == 0) return tostring(name);
+	var last = ..string.right(dir, 1);
+	if(last == "\" || last == "/") return dir ++ tostring(name);
+	return dir ++ "\" ++ tostring(name);
+};
+
+exists = function(path){
+	if(!path) return false;
+	path = tostring(path);
+	if(#path == 0) return false;
+	return ..io.exist(path) ? true : false;
+};
+
+//创建多级目录，已存在直接返回
+ensureDir = function(dir){
+	if(!dir) return null;
+	dir = tostring(dir);
+	if(#..string.trim(dir) == 0) return null;
+	if(..io.exist(dir)) return dir;
+	return ..fsys.createDir(dir);
+};
+
+//读文本，兼容 UTF-8 / UTF-8 BOM / UTF-16 BOM / 记事本 ANSI(GBK)
+//读不到返回 null —— 调用方自己决定用默认值
+readText = function(path){
+	if(!exists(path)) return null;
+	var s = ..string.load(path);
+	if(!s) return null;
+	if(#s >= 2){
+		var b1 = ..string.byte(..string.sub(s,1,1),1);
+		var b2 = ..string.byte(..string.sub(s,2,2),1);
+		if(b1 == 0xFF && b2 == 0xFE) return ..string.fromto(s,1200,65001);   //UTF-16 LE
+		if(b1 == 0xFE && b2 == 0xFF) return ..string.fromto(s,1201,65001);   //UTF-16 BE
+		if(b1 == 0xEF && b2 == 0xBB) return ..string.removeBom(s);           //UTF-8 BOM
+	}
+	if(!..string.isUtf8(s)) return ..string.fromto(s,936,65001);             //GBK
+	return s;
+};
+
+writeText = function(path, s){
+	return ..string.save(tostring(path), tostring(s)) ? true : false;
+};
+
+//按行拆分（CRLF / LF / CR 三种行尾全吃），返回数组。
+//★别用 string.split：它是按"字符集合"拆的，且返回值不能直接 for-in（见 language-pitfalls §28）
+//做法：先把 CRLF 和单独的 CR 都归一化成 LF，再按 LF 切 —— 这样三种行尾统一处理，不用在循环里判断。
+splitLines = function(text){
+	var out = {};
+	if(!text) return out;
+	text = tostring(text);
+	text = ..string.replaceLiteral(text, '\r\n', '\n');
+	text = ..string.replaceLiteral(text, '\r', '\n');
+
+	var start = 1;
+	var len = #text;
+	while(start <= len){
+		var pos = ..string.indexOf(..string.slice(text,start,len), '\n');
+		if(!pos){
+			..table.push(out, ..string.slice(text,start,len));
+			break;
+		}
+		..table.push(out, ..string.slice(text,start,start + pos - 2));
+		start = start + pos;
+	}
+	return out;
+};
+
+//统一成 CRLF：edit 控件只认 CRLF，纯 LF 塞进去会挤成一行
+toCrlf = function(s){
+	s = tostring(s);
+	s = ..string.replaceLiteral(s, '\r\n', '\n');
+	s = ..string.replaceLiteral(s, '\r', '\n');
+	s = ..string.replaceLiteral(s, '\n', '\r\n');
+	return s;
+};
+
+//去掉行尾的 \r \n（p.read() 吃掉 \n 但保留 \r，必须自己清）
+stripEol = function(s){
+	s = tostring(s);
+	while(#s > 0){
+		var last = ..string.right(s, 1);
+		if(last == '\r' || last == '\n') s = ..string.left(s, #s - 1);
+		else break;
+	}
+	return s;
+};
+
+nowStamp = function(){
+	return ..time().format("%Y%m%d-%H%M%S");
+};
+
+nowTime = function(){
+	return ..time().format("%H:%M:%S");
+};

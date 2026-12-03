@@ -1,0 +1,414 @@
+//main.aardio —— 批量套壳 GUI 骨架（只做界面 + 事件转发，业务全在 lib/demo/）
+//
+//【这个骨架解决什么】
+//   把任意命令行工具包装成"小白能用"的图形界面：批量跑、选项自动记住、
+//   实时看彩色日志、能中途停止、打完包是一个绿色便携的 exe。
+//
+//【开工顺序（别颠倒）】
+//   1. 先摸清 CLI：--help、退出码、输出编码、会不会卡在交互提示（见 cli-wrapper-gui.md §1）
+//   2. 改 lib/demo/cli.aardio：EXE_NAME、buildArgs、tag、退出码语义
+//   3. 跑 test/selftest.aardio 确认库没问题
+//   4. 再回来调界面（本文件）
+//
+//【关于位数】
+//   本进程是 32 位（aardio 宿主/发布的 exe 都是 i386 PE），
+//   子 CLI 是 64 位完全没关系：CreateProcess 启动 + 管道读写不受位数影响，
+//   只有"LoadLibrary 加载 64 位 DLL"不行——套壳不走那条路。
+
+import win.ui;
+import thread.command;
+import fsys.dlg;
+import fsys.dlg.dir;
+import process;
+import demo;
+
+/*DSG{{*/
+var winform = win.form(text="批量命令行工具 GUI 骨架";right=1000;bottom=712;font=LOGFONT(h=-13;name='Microsoft YaHei UI'))
+winform.add(
+lblList={cls="static";text="① 要处理的目标（一行一个，支持 # 注释行）";left=16;top=12;right=488;bottom=32;transparent=1;z=1};
+edtList={cls="edit";left=16;top=34;right=488;bottom=288;autohscroll=false;edge=1;multiline=1;vscroll=1;z=2};
+btnFile={cls="button";text="用记事本打开";left=16;top=296;right=166;bottom=328;z=3};
+btnReload={cls="button";text="重新载入";left=174;top=296;right=304;bottom=328;z=4};
+btnClearList={cls="button";text="清空列表";left=312;top=296;right=418;bottom=328;z=5};
+lblStat={cls="static";text="";left=16;top=336;right=488;bottom=356;transparent=1;z=6};
+lblOpts={cls="static";text="② 选项（改完自动记住，下次打开还在）";left=508;top=12;right=984;bottom=32;transparent=1;z=7};
+radioSingle={cls="radiobutton";text="模式 A";left=508;top=36;right=700;bottom=58;checked=1;z=8};
+radioFull={cls="radiobutton";text="模式 B";left=708;top=36;right=900;bottom=58;z=9};
+lblOut={cls="static";text="保存到：";left=508;top=66;right=560;bottom=88;transparent=1;z=10};
+edtOut={cls="edit";left=562;top=64;right=900;bottom=88;edge=1;z=11};
+btnOut={cls="button";text="浏览…";left=906;top=64;right=984;bottom=88;z=12};
+lblTimeout={cls="static";text="超时秒";left=508;top=96;right=576;bottom=116;transparent=1;z=13};
+edtTimeout={cls="edit";text="30";left=578;top=94;right=640;bottom=118;edge=1;z=14};
+lblRetry={cls="static";text="重试";left=652;top=96;right=700;bottom=116;transparent=1;z=15};
+edtRetry={cls="edit";text="3";left=702;top=94;right=764;bottom=118;edge=1;z=16};
+chkVerbose={cls="checkbox";text="详细日志";left=772;top=96;right=900;bottom=116;z=17};
+chkPerItem={cls="checkbox";text="每个目标使用独立输出子目录";left=508;top=126;right=860;bottom=146;z=18};
+progress={cls="progress";left=508;top=158;right=780;bottom=180;edge=1;max=100;min=0;z=19};
+lblProgress={cls="static";text="0 / 0";left=788;top=158;right=984;bottom=180;transparent=1;z=20};
+btnStart={cls="button";text="开始批量处理";left=508;top=192;right=648;bottom=228;z=21};
+btnStop={cls="button";text="停止";left=656;top=192;right=748;bottom=228;disabled=1;z=22};
+btnOpenOut={cls="button";text="打开输出目录";left=756;top=192;right=876;bottom=228;z=23};
+btnOpenLog={cls="button";text="打开日志目录";left=884;top=192;right=984;bottom=228;z=24};
+lblLog={cls="static";text="③ 运行日志（实时显示，同时写入 logs 目录）";left=16;top=366;right=600;bottom=386;transparent=1;z=25};
+logBox={cls="richedit";left=16;top=388;right=984;bottom=664;autohscroll=false;autoscroll=1;edge=1;multiline=1;readonly=1;vscroll=1;z=26};
+btnClearLog={cls="button";text="清空日志";left=16;top=672;right=136;bottom=704;z=27};
+lblStatus={cls="static";text="就绪";left=300;top=674;right=984;bottom=698;align="right";transparent=1;z=28}
+)
+/*}}*/
+
+//--------------------------------------------------------------------------
+// 路径与状态
+//--------------------------------------------------------------------------
+var appDir  = demo.util.appDir();
+var listPath = demo.targets.defaultPath();
+var cfgPath  = demo.config.defaultPath();
+var logDir   = demo.util.join(appDir, "logs");
+var runner   = null;
+var running  = false;
+
+//子进程输出编码：不进界面控件，但必须从 config.json 读进来再原样写回去，
+//否则 collect() 每次都把它重置成默认值（这个字段用户是手改 config.json 的）。
+var savedCodepage = 65001;
+
+//--------------------------------------------------------------------------
+// 日志：实测结论（test/selftest_logbox.aardio）
+//   ① appendText 的次数才是性能开关：逐行追加 2672ms，"50 行攒一批" 110ms（快 21 倍）
+//   ② richedit 的 limit 管不住 appendText（实测灌到 21 万字符仍在增长），别指望它防膨胀
+//   ③ "按行裁头"是负优化（慢 1.5~2.2 倍）；超长会话直接整体清空（O(1)）
+//--------------------------------------------------------------------------
+var LOG_KEEP = 2000000;      //界面日志到这个字符数就整体清空（完整内容在 logs 文件里）
+var logChars = 0;
+
+var colorOf = function(kind){
+	if(kind == "ok")   return 0x007A00;   //绿（COLORREF 是 BGR）
+	if(kind == "err")  return 0x0000CC;   //红
+	if(kind == "head") return 0x8B3A00;   //深蓝
+	if(kind == "info") return 0x606060;   //灰
+	if(kind == "dim")  return 0x808080;   //浅灰
+	return 0x303030;
+};
+
+var pushSeg = function(kind, s){
+	winform.logBox.appendText({textColor = colorOf(kind)}, s, '\r\n');
+	logChars = logChars + #s + 2;
+};
+
+//批量写：把连续同色的行合并成一次 appendText
+var appendBatch = function(segs){
+	var i = 1;
+	while(i <= #segs){
+		var k = segs[i].k;
+		var parts = {};
+		while(i <= #segs && segs[i].k == k){
+			..table.push(parts, tostring(segs[i].t));
+			i = i + 1;
+		}
+		pushSeg(k, ..string.join(parts, '\r\n'));
+	}
+	if(logChars > LOG_KEEP){
+		winform.logBox.text = "";
+		logChars = 0;
+		pushSeg("info", "……（界面日志已达上限，已清空；完整内容见 logs 目录下的日志文件）");
+	}
+};
+
+var appendLog = function(kind, text){
+	appendBatch({{k = kind; t = text}});
+};
+
+//--------------------------------------------------------------------------
+// 选项：界面 <-> 配置表
+//--------------------------------------------------------------------------
+var numOf = function(ctrl, dflt, lo, hi){
+	var n = tonumber(ctrl.text);
+	if(n === null) n = dflt;
+	n = math.floor(n);
+	if(n < lo) n = lo;
+	if(n > hi) n = hi;
+	ctrl.text = tostring(n);          //把纠正结果写回界面，用户能看到被夹了
+	return n;
+};
+
+var collect = function(){
+	var c = demo.config.defaults();
+	var r = demo.config.ranges();
+
+	if(winform.radioFull.checked) c.mode = "full"; else c.mode = "single";
+
+	c.outputDir = string.trim(winform.edtOut.text);
+	c.cliPath   = "";
+
+	c.timeout = numOf(winform.edtTimeout, 30, r.timeout[1], r.timeout[2]);
+	c.retry   = numOf(winform.edtRetry,    3, r.retry[1],   r.retry[2]);
+
+	c.verbose    = winform.chkVerbose.checked ? true : false;
+	c.perItemDir = winform.chkPerItem.checked ? true : false;
+	c.codepage   = savedCodepage;
+
+	return c;
+};
+
+var apply = function(c){
+	if(c.mode == "full"){
+		winform.radioFull.checked = 1;
+		winform.radioSingle.checked = 0;
+	}
+	else{
+		winform.radioSingle.checked = 1;
+		winform.radioFull.checked = 0;
+	}
+
+	winform.edtOut.text = c.outputDir;
+	winform.edtTimeout.text = tostring(c.timeout);
+	winform.edtRetry.text = tostring(c.retry);
+	winform.chkVerbose.checked = c.verbose ? 1 : 0;
+	winform.chkPerItem.checked = c.perItemDir ? 1 : 0;
+	savedCodepage = c.codepage;
+};
+
+var saveConfig = function(feedback){
+	var cfg = collect();
+	var ok = true;
+	try{ demo.config.save(cfgPath, cfg) }
+	catch(e){ ok = false }
+	if(!ok && feedback){
+		appendLog("err", "选项保存失败（程序可能被放在只读目录），本次设置仍生效。");
+	}
+	return ok;
+};
+
+//--------------------------------------------------------------------------
+// 目标列表
+//--------------------------------------------------------------------------
+var refreshStat = function(){
+	var arr = demo.targets.parse(winform.edtList.text);
+	var good, bad = demo.targets.validate(arr);
+	var msg = "共 " ++ #arr ++ " 个目标";
+	if(#bad > 0) msg = msg ++ "（其中 " ++ #bad ++ " 条会被跳过）";
+	msg = msg ++ "　列表文件：" ++ "list.txt";
+	winform.lblStat.text = msg;
+};
+
+var loadListToUI = function(){
+	var arr = demo.targets.load(listPath);
+	winform.edtList.text = demo.util.toCrlf(demo.targets.toText(arr));
+	refreshStat();
+};
+
+var saveListFromUI = function(){
+	var arr = demo.targets.parse(winform.edtList.text);
+	return demo.targets.save(listPath, arr);
+};
+
+//--------------------------------------------------------------------------
+// 运行状态
+//--------------------------------------------------------------------------
+var setRunning = function(on){
+	running = on ? true : false;
+	winform.btnStart.disabled = running ? 1 : 0;
+	winform.btnStop.disabled  = running ? 0 : 1;
+	winform.btnReload.disabled = running ? 1 : 0;
+	winform.btnClearList.disabled = running ? 1 : 0;
+};
+
+//--------------------------------------------------------------------------
+// 跨线程回调（工作线程 post 过来的）
+//--------------------------------------------------------------------------
+var wcLog = function(items){
+	if(type(items) != "table") return;
+	//工作线程每 100ms 攒一批，这里再按颜色合并，避免"一行一次 appendText"
+	var segs = {};
+	for(i=1; #items; 1){
+		var it = items[i];
+		if(type(it) == "table") ..table.push(segs, {k = it.k; t = it.t});
+	}
+	appendBatch(segs);
+
+	//appendText 只移动插入点不滚动视图
+	winform.logBox.setSel(-1);
+	winform.logBox.scroll(7/*_SB_BOTTOM*/);
+};
+
+var wcStatus = function(st){
+	if(type(st) != "table") return;
+	winform.progress.pos = st.index - 1;
+	winform.lblProgress.text = st.index ++ " / " ++ st.total;
+	winform.lblStatus.text = "正在处理第 " ++ st.index ++ " / " ++ st.total ++ " 个：" ++ st.text;
+};
+
+var wcDone = function(res){
+	if(type(res) != "table") return;
+	if(runner) runner.markDone();
+	setRunning(false);
+	winform.progress.pos = winform.progress.max;
+	if(res.stopped) winform.lblStatus.text = "已停止：成功 " ++ res.ok ++ " 个，失败 " ++ res.fail ++ " 个";
+	elseif(res.crash) winform.lblStatus.text = "异常结束：" ++ tostring(res.crash);
+	elseif(res.fail > 0) winform.lblStatus.text = "全部结束：成功 " ++ res.ok ++ " 个，失败 " ++ res.fail ++ " 个";
+	else winform.lblStatus.text = "全部结束：成功 " ++ res.ok ++ " 个，失败 0 个";
+};
+
+//--------------------------------------------------------------------------
+// 按钮事件
+//--------------------------------------------------------------------------
+winform.btnOut.oncommand = function(id,event){
+	var d = fsys.dlg.dir(winform.edtOut.text, winform.hwnd, "选择输出目录");
+	if(d) winform.edtOut.text = d;
+};
+
+winform.btnFile.oncommand = function(id,event){
+	saveListFromUI();
+	process.execute(listPath);
+};
+
+winform.btnReload.oncommand = function(id,event){
+	loadListToUI();
+	appendLog("info", "已从文件重新载入目标列表。");
+};
+
+winform.btnClearList.oncommand = function(id,event){
+	winform.edtList.text = "";
+	saveListFromUI();
+	refreshStat();
+};
+
+winform.btnClearLog.oncommand = function(id,event){
+	winform.logBox.text = "";
+	logChars = 0;
+};
+
+winform.btnOpenOut.oncommand = function(id,event){
+	var cfg = collect();
+	var d = string.trim(cfg.outputDir);
+	if(#d == 0) d = demo.util.join(appDir, "output");
+	demo.util.ensureDir(d);
+	process.execute(d);
+};
+
+winform.btnOpenLog.oncommand = function(id,event){
+	demo.util.ensureDir(logDir);
+	process.execute(logDir);
+};
+
+winform.btnStart.oncommand = function(id,event){
+	if(running) return;
+
+	//① 存档当前界面状态
+	saveConfig(false);
+	saveListFromUI();
+
+	//② 校验目标
+	var arr = demo.targets.parse(winform.edtList.text);
+	if(#arr == 0){
+		winform.msgbox("还没有目标。请在左边一行一个填上，或点「用记事本打开」编辑列表。");
+		return;
+	}
+	var good, bad = demo.targets.validate(arr);
+	if(#good == 0){
+		winform.msgbox("列表里没有可用的目标（" ++ #bad ++ " 条都被跳过了）。");
+		return;
+	}
+
+	var opts = collect();
+	var exePath, why = demo.cli.resolve(opts.cliPath);
+	if(!exePath){
+		winform.msgbox(tostring(why));
+		return;
+	}
+
+	//③ 清界面日志，准备开场白（同时要写进日志文件，所以先攒起来）
+	winform.logBox.text = "";
+	logChars = 0;
+
+	demo.util.ensureDir(logDir);
+	var logPath = demo.util.join(logDir, "run-" ++ demo.util.nowStamp() ++ ".log");
+
+	var intros = {};
+	var pre = {};
+	var addPre = function(k, t){ ..table.push(pre, {k = k; t = t}) };
+
+	var outShown = string.trim(opts.outputDir);
+	if(#outShown == 0) outShown = demo.util.join(appDir, "output");
+
+	addPre("head", "开始批量处理：" ++ #good ++ " 个目标（跳过 " ++ #bad ++ " 条无效行）");
+	addPre("info", "命令行工具：" ++ exePath);
+	addPre("info", "日志文件：" ++ logPath);
+	addPre("info", "输出目录：" ++ outShown);
+	addPre("dim",  "提示：每处理一个目标都会在日志里打印「等价命令行」，可直接复制到 cmd 里复现。");
+	if(#bad > 0){
+		for(i=1; #bad; 1){
+			addPre("dim", "  跳过第 " ++ bad[i].index ++ " 行（" ++ bad[i].reason ++ "）：" ++ bad[i].text);
+		}
+	}
+	addPre("head", "");
+
+	for(i=1; #pre; 1){
+		appendLog(pre[i].k, pre[i].t);
+		..table.push(intros, pre[i].t);
+	}
+
+	//④ 起线程
+	setRunning(true);
+	winform.progress.pos = 0;
+	winform.lblProgress.text = "0 / " ++ #good;
+	winform.lblStatus.text = "正在启动…";
+
+	runner = demo.runner(winform.hwnd);
+	var ok, err = runner.start(good, opts, logPath, ..string.join(intros, '\r\n'));
+	if(!ok){
+		setRunning(false);
+		winform.lblStatus.text = "启动失败";
+		appendLog("err", "启动失败：" ++ tostring(err));
+	}
+};
+
+winform.btnStop.oncommand = function(id,event){
+	if(!running) return;
+	appendLog("err", "正在停止…（当前目标会被中断）");
+	winform.btnStop.disabled = 1;
+	if(runner) runner.stop();
+};
+
+//--------------------------------------------------------------------------
+// 订阅工作线程的回调
+//--------------------------------------------------------------------------
+//★漏了这三行 = 工作线程把消息 post 出去但没人接：
+//  日志只有开场白、进度不动、状态栏永远停在"正在启动…"，
+//  最后靠兜底定时器显示"未收到完成通知"（而日志文件里其实是完整的）。
+//回调名必须和 runner 里 thread.command.post(hwnd, "wcLog"/...) 的字符串一致。
+var cmd = thread.command(winform);
+cmd.wcLog    = wcLog;
+cmd.wcStatus = wcStatus;
+cmd.wcDone   = wcDone;
+
+//--------------------------------------------------------------------------
+// 兜底定时器：工作线程可能没来得及发 wcDone，按钮不能永久卡死
+//--------------------------------------------------------------------------
+winform.setInterval( function(){
+	if(!running) return;
+	if(runner && !runner.running()){
+		setRunning(false);
+		winform.lblStatus.text = "已结束（未收到完成通知，详见日志）";
+		appendLog("err", "工作线程已退出但没有发出完成通知，请查看日志文件。");
+	}
+}, 1000);
+
+//--------------------------------------------------------------------------
+// 初始化
+//--------------------------------------------------------------------------
+winform.show();
+
+demo.util.ensureDir(logDir);
+demo.targets.ensureFile(listPath);
+
+var cfg, note = demo.config.load(cfgPath);
+apply(cfg);
+saveConfig(false);              //把夹取/补全后的值写回，用户下次看到的就是真实生效值
+if(note) appendLog("info", note);
+
+loadListToUI();
+
+appendLog("head", "批量命令行工具 GUI —— 骨架 v1.0");
+appendLog("info", "程序目录：" ++ appDir);
+appendLog("dim",  "把 lib/demo/cli.aardio 里的 EXE_NAME / buildArgs / tag 改成你的命令行工具，就可以用了。");
+
+win.loopMessage();

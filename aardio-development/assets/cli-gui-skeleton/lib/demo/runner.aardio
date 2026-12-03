@@ -1,0 +1,287 @@
+//lib/demo/runner.aardio —— 批量串行调度器（工作线程 + 跨线程消息）
+//
+//一个目标跑完再跑下一个。所有耗时活都在工作线程里，界面线程只收消息、刷控件。
+//
+//跨线程两条通道：
+//   工作线程 -> 界面：thread.command.post(hwnd, "wcLog"/"wcStatus"/"wcDone", 数据)
+//   界面 -> 工作线程：thread.table 共享表里的 stop / pid
+//
+//★三条铁律（违反任何一条，界面都会永久卡死，见 language-pitfalls.md §27）：
+//   1. 线程函数按源码重新编译，**不能引用任何外部变量**——包括同文件的文件级 var。
+//      要用的工具函数（比如 dur）必须定义在 _worker 函数体内部；
+//   2. 线程里需要的库要在函数体内自己 import 一遍；
+//   3. 收尾段（统计 + 发 wcDone）必须独立 try 住，并且 wcDone 本身也 try ——
+//      否则一旦收尾抛异常，"完成通知"永远发不出去，界面按钮就永久灰着。
+//
+//注意 namespace 写父命名空间 demo（不是 demo.runner），这样 class runner 才等于 demo.runner。
+//写成 namespace demo.runner; + class runner 会变成 demo.runner.runner，外部调用时报
+//"Attempt to call: table"。
+
+import thread;
+import thread.command;
+import thread.table;
+import process;
+import demo.cli;
+import demo.util;
+
+namespace demo;
+
+var _worker;
+
+class runner {
+	ctor(hwnd){
+		this.hwnd = hwnd;
+		this.$bus = ..thread.table();
+		this.$handle = null;
+		this.$tid = null;
+		this.$running = false;
+	}
+
+	//返回 成功?, 错误信息
+	start = function(list, opts, logPath, intro){
+		if(this.running()) return false, "已经有一批任务在跑了";
+
+		var exePath, err = ..demo.cli.resolve(opts.cliPath);
+		if(!exePath) return false, err;
+
+		var bus = ..thread.table();
+		bus.set("stop", false);
+		bus.set("pid", 0);
+		this.$bus = bus;
+		this.$running = true;
+
+		var h, tid = ..thread.create(_worker, exePath, list, opts, this.hwnd, logPath, bus, intro);
+		this.$handle = h;
+		this.$tid = tid;
+		if(!h){
+			this.$running = false;
+			return false, "创建工作线程失败";
+		}
+		return true;
+	}
+
+	//停止：先置标志（目标之间不再继续），再杀掉当前子进程（正在跑的那个立刻断）
+	stop = function(){
+		if(!this.$running) return;
+		this.$bus.set("stop", true);
+		var pid = this.$bus.get("pid");
+		if(pid && pid != 0){
+			try{ ..process.kill(pid) }
+			catch(e){ }
+		}
+	}
+
+	//是否还在跑：顺手回收已经退出的线程句柄。
+	//界面用定时器轮询它，就算工作线程没来得及发 wcDone（比如崩了），按钮也不会永久卡死。
+	running = function(){
+		if(!this.$running) return false;
+		if(this.$handle){
+			var done = ..thread.waitAny(this.$handle, 0);
+			if(done){
+				..raw.closeHandle(this.$handle);
+				this.$handle = null;
+				this.$running = false;
+			}
+		}
+		return this.$running;
+	}
+
+	//等线程真正退出（关窗口时用）
+	wait = function(ms){
+		if(!this.$handle) return true;
+		if(ms === null) ms = 3000;
+		var done = ..thread.waitAny(this.$handle, ms);
+		if(done){
+			..raw.closeHandle(this.$handle);
+			this.$handle = null;
+		}
+		this.$running = false;
+		return done;
+	}
+
+	//由界面线程在收到 wcDone 时调用
+	markDone = function(){
+		this.$running = false;
+		if(this.$handle){
+			try{ ..thread.waitAny(this.$handle, 1000); ..raw.closeHandle(this.$handle) }
+			catch(e){ }
+			this.$handle = null;
+		}
+	}
+}
+
+//--------------------------------------------------------------------------
+// 工作线程
+//--------------------------------------------------------------------------
+_worker = function(exePath, list, opts, hwnd, logPath, bus, intro){
+	import thread;
+	import thread.command;
+	import demo.cli;
+	import demo.util;
+
+	var total = #list;
+	var okCount = 0;
+	var failCount = 0;
+	var stopped = false;
+	var crashMsg = null;
+	var t0 = ..time.tick();
+
+	//---- 日志文件：工作线程自己拿句柄自己写，界面卡不卡都不丢 ----
+	var logFile = null;
+	try{ logFile = ..io.file(logPath, "w+b") }
+	catch(e){ logFile = null }
+
+	var writeFile = function(text){
+		if(!logFile) return;
+		logFile.write(tostring(text) ++ '\r\n');
+		logFile.flush();
+	};
+
+	//界面准备好的开场白（含被跳过的无效行），先写进文件，保证日志文件里有完整脉络
+	if(intro && #tostring(intro) && logFile){
+		try{ logFile.write(tostring(intro) ++ '\r\n'); logFile.flush() }
+		catch(e){ }
+	}
+
+	//---- 攒批推送：一行一条消息会把队列和界面都拖慢 ----
+	var pending = {};
+	var lastPost = ..time.tick();
+
+	var flush = function(force){
+		if(#pending == 0) return;
+		var now = ..time.tick();
+		if(!force && (now - lastPost) < 100) return;
+		..thread.command.post(hwnd, "wcLog", pending);
+		pending = {};
+		lastPost = now;
+	};
+
+	var emit = function(kind, text){
+		text = tostring(text);
+		..table.push(pending, {k = kind; t = text});
+		writeFile(text);
+		flush(false);
+	};
+
+	var fail = function(msg){ emit("err", msg); flush(true) };
+
+	//★工具函数必须定义在线程体内（铁律 1）
+	var dur = function(sec){
+		sec = ..math.floor(sec);
+		if(sec < 0) sec = 0;
+		if(sec < 60) return sec ++ " 秒";
+		var m = ..math.floor(sec / 60);
+		return m ++ " 分 " ++ (sec - m * 60) ++ " 秒";
+	};
+
+	//---- 输出目录：空则用 程序目录\output；相对路径按程序目录解析 ----
+	var root = ..string.trim(tostring(opts.outputDir));
+	if(#root == 0) root = ..demo.util.join(..demo.util.appDir(), "output");
+
+	var isAbs = false;
+	if(#root >= 2){
+		if(..string.sub(root,1,1) == "\" && ..string.sub(root,2,2) == "\") isAbs = true;
+		if(..string.sub(root,2,2) == ":") isAbs = true;
+	}
+	if(#root >= 1 && ..string.sub(root,1,1) == "/") isAbs = true;
+	if(!isAbs) root = ..demo.util.join(..demo.util.appDir(), root);
+	..demo.util.ensureDir(root);
+
+	//---- 主循环 ----
+	try{
+		for(i=1; total; 1){
+			if(bus.get("stop")){ stopped = true; break }
+
+			var target = list[i];
+			..thread.command.post(hwnd, "wcStatus", {index = i; total = total; text = target});
+
+			var outDir = root;
+			if(opts.perItemDir){
+				//每个目标一个子目录，名字用序号（避免目标名里的非法字符）
+				outDir = ..demo.util.join(root, ..string.format("%03d", i));
+				..demo.util.ensureDir(outDir);
+			}
+
+			var args = ..demo.cli.buildArgs(target, opts, outDir);
+
+			emit("head", "");
+			emit("head", "═══ 第 " ++ i ++ " / " ++ total ++ " 个：" ++ target);
+			emit("dim",  "    输出：" ++ outDir);
+			emit("dim",  "    命令：" ++ ..demo.cli.preview(args));
+
+			var code, err = ..demo.cli.run(
+				exePath
+				,args
+				,function(line){
+					var kind = ..demo.cli.tag(line);
+					if(kind == "plain") kind = "dim";
+					emit(kind, line);
+				}
+				,function(pid){ bus.set("pid", pid) }
+				,function(){ return bus.get("stop") }
+				,opts.codepage
+			);
+
+			flush(true);
+			bus.set("pid", 0);
+
+			if(err){
+				failCount = failCount + 1;
+				fail("    × 本站未完成：" ++ err);
+				if(err == "已停止"){ stopped = true; break }
+			}
+			elseif(code == 0){
+				okCount = okCount + 1;
+				emit("ok", "    √ 本站完成");
+			}
+			elseif(code === null){
+				failCount = failCount + 1;
+				fail("    × 取不到退出码，视为失败");
+			}
+			else{
+				failCount = failCount + 1;
+				emit("err", "    × 本站有失败项（退出码 " ++ code ++ "）");
+			}
+		}
+	}
+	catch(e){ crashMsg = tostring(e) }
+
+	//---- 收尾：独立 try，且 wcDone 一定发得出去（铁律 3）----
+	var seconds = 0;
+	try{
+		seconds = (..time.tick() - t0) / 1000;
+		emit("head", "");
+		if(crashMsg) emit("err", "任务异常中断：" ++ crashMsg);
+		if(stopped){
+			emit("err", "已停止：成功 " ++ okCount ++ " 个，失败 " ++ failCount ++ " 个，用时 " ++ dur(seconds));
+		}
+		else{
+			var kind = "ok";
+			if(failCount > 0) kind = "err";
+			emit(kind, "全部结束：成功 " ++ okCount ++ " 个，失败 " ++ failCount ++ " 个，用时 " ++ dur(seconds));
+		}
+		emit("dim", "日志文件：" ++ logPath);
+		flush(true);
+	}
+	catch(e){ if(crashMsg === null) crashMsg = tostring(e) }
+
+	if(logFile){ try{ logFile.close() } catch(e){ } }
+
+	try{
+		..thread.command.post(hwnd, "wcDone", {
+			ok = okCount; fail = failCount; stopped = stopped;
+			seconds = seconds; crash = crashMsg; logPath = logPath;
+		});
+	}
+	catch(e){ }
+};
+
+/**intellisense()
+demo.runner = 批量串行调度器（工作线程 + 跨线程消息）。
+demo.runner(.(窗口句柄) = 创建调度器，句柄用于把日志/进度回传到界面线程。
+!demo_runner.start(.(目标数组,选项表,日志路径,开场白) = 启动一批任务，返回 成功?,错误信息。
+!demo_runner.stop() = 停止：目标之间不再继续，正在跑的立刻杀掉。
+!demo_runner.running() = 是否还在跑（会顺手回收已退出的线程）。
+!demo_runner.wait(.(毫秒) = 等待工作线程退出。
+!demo_runner.markDone() = 界面收到 wcDone 后复位状态。
+end intellisense**/

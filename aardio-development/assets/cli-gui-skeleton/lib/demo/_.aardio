@@ -1,0 +1,12 @@
+//lib/demo/_.aardio —— 库索引：import demo; 一次拿到整包
+//
+//索引文件是 import 规则的例外：只需 import 列表 + namespace 声明，不需要同名 class。
+//【改名清单】把 demo 全部换成你的库名（本行、每一条 import、namespace）。
+
+import demo.util;
+import demo.config;
+import demo.targets;
+import demo.cli;
+import demo.runner;
+
+namespace demo;

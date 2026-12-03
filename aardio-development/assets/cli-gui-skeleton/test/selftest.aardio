@@ -1,0 +1,131 @@
+//test/selftest.aardio —— 骨架自检：util / config / targets / cli 的纯逻辑
+//
+//运行（把 <aproj> 换成本工程目录):
+//   python <skill>/scripts/aardio_ide.py run default.aproj test/selftest.aardio
+//结果写在 test/_selftest.log，最后一行是 PASS/FAIL。
+
+import fsys;
+import demo;
+
+var LOG = ..io.fullpath("\test\_selftest.log");
+var lines = {};
+var pass = 0;
+var fail = 0;
+
+var w = function(s){
+	..table.push(lines, tostring(s));
+	..string.save(LOG, ..string.join(lines, '\r\n'));
+};
+
+var check = function(name, cond, detail){
+	if(cond){ pass = pass + 1; w("  PASS  " ++ name) }
+	else { fail = fail + 1; w("  FAIL  " ++ name ++ "   << " ++ tostring(detail)) }
+};
+
+//--------------------------------------------------------------------------
+w("[util]");
+check("appDir 以反斜杠结尾", ..string.right(..demo.util.appDir(),1) == "\", ..demo.util.appDir());
+check("join 自动补分隔符", ..demo.util.join("C:\a","b.txt") == "C:\a\b.txt", ..demo.util.join("C:\a","b.txt"));
+check("join 不重复加分隔符", ..demo.util.join("C:\a\","b.txt") == "C:\a\b.txt", ..demo.util.join("C:\a\","b.txt"));
+
+var sl = ..demo.util.splitLines('a\r\nb\nc\rd\r\n');
+check("splitLines 三种行尾都吃", #sl == 4, #sl);
+check("splitLines 内容正确", sl[1] == "a" && sl[2] == "b" && sl[3] == "c" && sl[4] == "d", ..string.join(sl,"|"));
+
+check("stripEol 去掉 \\r", ..demo.util.stripEol('abc\r') == "abc", ..demo.util.stripEol('abc\r'));
+check("stripEol 去掉 \\r\\n", ..demo.util.stripEol('abc\r\n') == "abc", ..demo.util.stripEol('abc\r\n'));
+
+var crlf = ..demo.util.toCrlf('a\nb\nc');
+check("toCrlf 把 LF 变 CRLF", crlf == 'a\r\nb\r\nc', #crlf);
+
+//--------------------------------------------------------------------------
+w("[config]");
+var tmpDir = ..io.fullpath("\test\_tmp");
+..demo.util.ensureDir(tmpDir);
+var cfgFile = ..demo.util.join(tmpDir, "cfg.json");
+
+var d = ..demo.config.defaults();
+check("默认值有 timeout", d.timeout == 30, d.timeout);
+var dx = ..demo.config.defaults();
+dx.timeout = 999;
+check("defaults 返回独立副本", ..demo.config.defaults().timeout == 30, ..demo.config.defaults().timeout);
+
+var c1 = ..demo.config.defaults();
+c1.mode = "full"; c1.timeout = 60; c1.verbose = true;
+check("保存配置成功", ..demo.config.save(cfgFile, c1) ? true : false);
+var c2, note2 = ..demo.config.load(cfgFile);
+check("读回 mode", c2.mode == "full", c2.mode);
+check("读回 timeout", c2.timeout == 60, c2.timeout);
+check("读回 verbose", c2.verbose == true, tostring(c2.verbose));
+
+//范围夹取
+..string.save(cfgFile, '{"mode":"FULL","timeout":99999,"retry":-5,"verbose":"yes"}');
+var c3 = ..demo.config.load(cfgFile);
+check("timeout 被夹到上限", c3.timeout == 3600, c3.timeout);
+check("retry 被夹到下限", c3.retry == 0, c3.retry);
+check("mode 大小写不敏感", c3.mode == "full", c3.mode);
+check("布尔兼容字符串 yes", c3.verbose == true, tostring(c3.verbose));
+
+//坏 JSON
+..string.save(cfgFile, "{这不是 json");
+var c4, note4 = ..demo.config.load(cfgFile);
+check("坏 JSON 退回默认值", c4.timeout == 30 && c4.mode == "single", c4.timeout);
+check("坏 JSON 给出提示", note4 != null, note4);
+
+//--------------------------------------------------------------------------
+w("[targets]");
+var arr = ..demo.targets.parse('# 注释\n\naaa\nbbb\n;也忽略\n');
+check("parse 跳过注释与空行", #arr == 2, #arr);
+check("parse 保留顺序", arr[1] == "aaa" && arr[2] == "bbb", ..string.join(arr,"|"));
+
+var txt = ..demo.targets.toText(arr);
+check("toText 带头部注释", ..string.indexOf(txt, "# 每行一个目标") != null);
+check("toText 用 CRLF", ..string.indexOf(txt, '\r\n') !== null, #txt);
+var arr2 = ..demo.targets.parse(txt);
+check("toText/parse 往返一致", #arr2 == 2 && arr2[1] == "aaa", #arr2);
+
+var good, bad = ..demo.targets.validate({"ok1", "有 空格", "ok2", ""});
+check("validate 分出可用项", #good == 2, #good);
+check("validate 分出无效项", #bad == 2, #bad);
+check("validate 给出原因", bad[1].reason != null, bad[1].reason);
+
+var listFile = ..demo.util.join(tmpDir, "list.txt");
+check("保存列表", ..demo.targets.save(listFile, {"x1","x2"}) ? true : false);
+var rl = ..demo.targets.load(listFile);
+check("读回列表", #rl == 2 && rl[1] == "x1", #rl);
+
+//--------------------------------------------------------------------------
+w("[cli] 参数构造必须逐字节可控");
+var opts = ..demo.config.defaults();
+opts.mode = "single"; opts.timeout = 30; opts.retry = 3; opts.verbose = false;
+var a1 = ..demo.cli.buildArgs("t1.com", opts, "C:\out");
+var s1 = ..string.join(a1, " ");
+w("  single 参数 = " ++ s1);
+check("参数个数 = 9", #a1 == 9, #a1);
+check("位置参数在最前", a1[1] == "t1.com", a1[1]);
+check("带值参数紧跟值", a1[2] == "-o" && a1[3] == "C:\out", a1[2] ++ "/" ++ a1[3]);
+check("布尔开关才追加 -v", ..string.indexOf(s1, "-v") === null, s1);
+
+opts.verbose = true;
+var a2 = ..demo.cli.buildArgs("t1.com", opts, "C:\out");
+check("verbose 打开后多一个参数", #a2 == 10, #a2);
+check("verbose 在最后", a2[#a2] == "-v", a2[#a2]);
+
+var pv = ..demo.cli.preview(..demo.cli.buildArgs("t1.com", opts, "C:\out dir"));
+w("  preview = " ++ pv);
+//注意：aardio 双引号不解释反斜杠，所以不能写 "\"x\"" 来构造带引号的串（会成为语法错）。
+//要引号字符就用 string.char(34)。
+var q = ..string.char(34);
+check("preview 给带空格的路径加引号", ..string.indexOf(pv, q ++ "C:\out dir" ++ q) != null, pv);
+
+//--------------------------------------------------------------------------
+w("[cli] tag 分级");
+check("失败 0 项 判 ok", ..demo.cli.tag("完成：页面 1 个，失败 0 项") == "ok", ..demo.cli.tag("完成：页面 1 个，失败 0 项"));
+check("带编号的进度行判 info", ..demo.cli.tag("[    4] 完成：…失败 0 项") == "info", ..demo.cli.tag("[    4] 完成：…失败 0 项"));
+check("含失败判 err", ..demo.cli.tag("下载失败: 404") == "err", ..demo.cli.tag("下载失败: 404"));
+check("空行判 plain", ..demo.cli.tag("") == "plain", ..demo.cli.tag(""));
+
+//--------------------------------------------------------------------------
+w("");
+w("=== 结果：" ++ pass ++ " 通过，" ++ fail ++ " 失败 ===");
+if(fail == 0) w("ALL PASS");

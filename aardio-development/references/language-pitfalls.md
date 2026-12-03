@@ -711,3 +711,216 @@ if(rv === false){ stopped = true; }        //✓ 先取值，再显式比较
   这样「最后一条是哪句」就直接告诉你在哪一段断的；
 - 整个 `main()` 用 `call(main,null)` 包起来，把 `tostring(err)` 写进同一个日志——
   否则错误只存在于那个会卡死线程的弹框里。
+
+## 26. 子命名空间会让类名多一层（`namespace a.b;` + `class b` = `a.b.b`）
+
+库文件的三件套是「`import` 列表里的名字 + `namespace` 声明 + 同名 `class`」。
+**`namespace` 那一行写的是「父命名空间」，不是「这个类的全名」。**
+
+```aardio
+//lib/mycli/runner.aardio
+import thread;
+namespace mycli;          //✓ 父命名空间
+class runner { ctor(hwnd){ ... } }
+// → 对外是 mycli.runner
+```
+
+```aardio
+//lib/mycli/runner.aardio
+namespace mycli.runner;   //✗ 写成了全名
+class runner { ... }
+// → 实际变成 mycli.runner.runner
+// → 外部 mycli.runner(hwnd) 变成「调用一张表」
+```
+
+现象：`Attempt to call: table`，且**报在调用点**（比如 `main.aardio:360`），
+看起来像是「类构造失败」，实际是名字多了一层。
+
+对照组最容易混的是**单文件库**（`lib/foo.aardio` 这种由 `import foo` 直接加载的）：
+那种文件里 `namespace foo;` + `class foo` 正好等于 `foo`，是对的。
+**凡是 `lib/<name>/<module>.aardio` 的子模块，`namespace` 一律只写 `<name>`。**
+
+判断口诀：`namespace` 的值 + `class` 的值 = 你想让外部用的全名。
+
+### 但「没有 class 的文件」是另一回事
+
+上面那条**只对「文件里有同名 class」成立**。如果子模块用的是**平铺函数**（没有 class），
+`namespace` 就必须写**完整路径**，否则这些函数根本没有落脚点：
+
+```aardio
+//lib/mycli/util.aardio —— 平铺写法（无 class）
+namespace mycli.util;          //✓ 完整路径，appDir 就挂在 mycli.util 下
+appDir = function(){ return ..io.fullpath("\") };
+```
+
+```aardio
+//lib/mycli/runner.aardio —— class 写法
+namespace mycli;               //✓ 父命名空间，class runner 补上最后一段
+class runner { ctor(hwnd){ ... } }
+```
+
+两种写法都能被 `import mycli.util` / `import mycli.runner` 正确加载，
+**区别只在「有没有 class 要补最后那一段」**：
+
+| 文件内容 | `namespace` 写 | 结果 |
+| --- | --- | --- |
+| `appDir = function(){}`（无 class） | `mycli.util` | `mycli.util.appDir` ✓ |
+| `class util {}` | `mycli` | `mycli.util` ✓ |
+| `class util {}` | `mycli.util` | `mycli.util.util` ✗ |
+| `appDir = function(){}`（无 class） | `mycli` | 函数挂在 `mycli` 下，`mycli.util.appDir` 是 null ✗ |
+
+选型建议：**没有实例状态就用平铺函数**（少一层 `()`、不踩 ctor 的坑），
+**需要保存 hwnd / 句柄 / 内部状态才用 class**。
+
+## 27. 线程函数调不到文件级 `var`：而且它是静默 `null`
+
+§11 说了「线程函数不能有闭包」。这里补一个更隐蔽的变体：**连同一文件里的文件级 `var` 也调不到**。
+
+```aardio
+var _fmtDuration = function(sec){ ... };     //文件级
+
+_worker = function(a, b){                    //线程入口
+	//...
+	emit("用时 " ++ _fmtDuration(sec));      //✗ null → attempt to call null
+}
+```
+
+为什么会这样：`thread.create()` 把函数**按源码重新编译**到新线程里，
+新线程没有这个文件的编译期上下文，`var` 全是 `null`。
+它不是编译错误，所以你写完、IDE 也不报错，直到运行到那一行才炸。
+
+**真正致命的不是报错，是报在哪一段**：
+
+| 出错位置 | 后果 |
+| --- | --- |
+| 主循环体里 | 主循环被 `try` 兜住，还能走到收尾 → 日志里有一条"异常中断"，能查 |
+| **收尾段里** | 「发完成通知」这句永远执行不到 → **界面按钮永久卡死**，只能杀进程 |
+
+所以两条规则一起用：
+
+1. 线程里要用的工具函数，**定义在 `_worker` 函数体内部**（天然没有外部引用问题）；
+2. 收尾段（统计 + `wcDone`）**单独再套一个 `try`**，并且把 `wcDone` 也 `try` 住。
+
+```aardio
+_worker = function(...){
+	import thread.command;
+
+	var dur = function(sec){ ... };          //① 体内定义
+
+	try{ /* 主循环 */ }
+	catch(e){ crashMsg = tostring(e) }
+
+	var seconds = 0;
+	try{ /* 统计并 emit 结论 */ }            //② 收尾独立 try
+	catch(e){ if(crashMsg === null) crashMsg = tostring(e) }
+
+	try{ ..thread.command.post(hwnd, "wcDone", {...}) }   //③ 一定发得出去
+	catch(e){ }
+}
+```
+
+再配一个界面侧的兜底定时器（1 秒轮询 `runner.running()`），三保险。
+
+## 28. `string.split` 是「按字符集合拆」，而且不能直接 `for-in`
+
+两个独立的陷阱，经常一起踩：
+
+```aardio
+//① 按字符集合拆，不是按整串拆
+..string.split("a,b;c", ",;")          // → {"a","b","c"}     ✓ 看起来正常
+..string.split("a<SEP>b", "<SEP>")     // → {"a","","","b",""} ✗ 按字符 < S E P > 全拆了
+
+//如果要按整词拆：
+..string.splitLiteral("a<SEP>b", "<SEP>")   // → {"a","b"}
+```
+
+```aardio
+//② 返回值是表，但 for-in 会把它当迭代器调用
+for(k, v in ..string.split(text, "\n")){ ... }
+// → Attempt to call: table
+
+//正确：先赋给局部变量，再用数值 for
+var lines = ..string.split(text, "\n");
+for(i=1; #lines; 1){ ... }
+```
+
+**但真正需要「按行拆」时，两个都别用**——`string.split(text, "\r\n")` 会把
+每一个 `\r` 和每一个 `\n` 都当分隔符，连续空行被吞、行数对不上。
+手写一个按行拆分更可靠。**关键是先归一化行尾再切**——如果在循环里逐个判断 `\r`，
+"单独 `\r` 作行尾"这种情况会被漏掉（我第一版就是这样，自检里 `a\r\nb\nc\rd\r\n` 只切出 3 段）：
+
+```aardio
+splitLines = function(text){
+	var out = {};
+	if(!text) return out;
+	text = tostring(text);
+
+	//① 先把 CRLF 和单独的 CR 都变成 LF，后面只按 LF 切
+	text = ..string.replaceLiteral(text, '\r\n', '\n');
+	text = ..string.replaceLiteral(text, '\r', '\n');
+
+	var start = 1;
+	var len = #text;
+	while(start <= len){
+		var pos = ..string.indexOf(..string.slice(text,start,len), '\n');
+		if(!pos){ ..table.push(out, ..string.slice(text,start,len)); break; }
+		..table.push(out, ..string.slice(text,start,start + pos - 2));
+		start = start + pos;
+	}
+	return out;
+}
+```
+
+自检断言要覆盖三种行尾混用：
+
+```aardio
+var sl = splitLines('a\r\nb\nc\rd\r\n');   //★注意用单引号
+check("三种行尾都吃", #sl == 4, #sl);
+```
+
+顺带一个高频"假失败"：**自检脚本自己用双引号写 `"a\r\nb"`**，那是 19 个字面字符、没有真实换行，
+于是断言 a 全挂但程序本身没错。见到"逻辑明显正确却整片 FAIL"，先检查测试里的引号。
+
+## 29. `::SendMessage` 的 `wParam` 不接受裸 number，整数要用 `::SendMessageInt`
+
+```aardio
+::SendMessage(hwnd, 0xC9/*_EM_LINEFROMCHAR*/, 12345, 0)
+// → 'SendMessage' Bad argument @3
+//    {Expected}:pointer  {Got}:number
+```
+
+`::SendMessage` 的形参按 `pointer` 声明；传纯整数要换 `::SendMessageInt`：
+
+```aardio
+::SendMessageInt(hwnd, 0xC9/*_EM_LINEFROMCHAR*/, cut, 0)
+```
+
+判断依据：**看官方库源码怎么写的**。`win/ui/ctrl/richedit.aardio` 里凡是传数值的
+一律 `::SendMessageInt(hwnd, msg, wParam, lParam)`，凡是要传结构体的才用 `::User32.SendMessage`。
+
+## 30. 包了 raw API 的库函数，可能返回「额外的一个结构体」
+
+`richedit.getLength()` 看着像返回一个数字，实际上：
+
+```aardio
+//lib/win/ui/ctrl/richedit.aardio
+getLength = function(raw){
+	if(raw) return ::SendMessage(owner.hwnd, 0xE/*_WM_GETTEXTLENGTH*/);
+	return ::User32.SendMessage(owner.hwnd, 0x45F/*_EM_GETTEXTLENGTHEX*/, {INT f = 0;UINT cp = 1200}, 0)
+};
+```
+
+**aardio 的 raw API 会把传入的结构体参数连着返回值一起返回**，所以它返回 `(len, struct)` 两个值。
+单看 `local n = f()` 没问题；一旦嵌套进别的调用就出事：
+
+```aardio
+tostring(winform.logBox.getLength())
+// → 'tostring' Bad argument @2  {Expected}:number  {Got}:table
+//   因为第二个返回值被当成 tostring 的第 2 个参数传了进去
+```
+
+规则：
+
+- **任何「包了 raw API 的库函数」，调用后先赋值再使用**，别直接嵌套；
+- 判断方法：打开库源码，看里面有没有 `{...}` 结构体实参——有就一定会多返回一个；
+- 同类可疑函数：`getLength` / `getTextRange` / `getCharformat` 等一切带结构体的 getter。

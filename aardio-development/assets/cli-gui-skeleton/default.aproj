@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<project ver="10" name="CliGuiSkeleton" libEmbed="true" ui="win" output="CliGuiSkeleton.exe" CompanyName="YourName" FileDescription="批量命令行工具 GUI 骨架" LegalCopyright="Copyright (C) 2026" ProductName="CliGuiSkeleton" InternalName="CliGuiSkeleton" FileVersion="1.0.0.0" ProductVersion="1.0.0.0" publishDir="/dist/" dstrip="false">
+	<file name="main.aardio" path="main.aardio" comment="main.aardio"/>
+	<folder name="test" path="test" embed="false"/>
+</project>

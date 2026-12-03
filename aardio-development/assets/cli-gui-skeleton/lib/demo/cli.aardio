@@ -1,0 +1,152 @@
+//lib/demo/cli.aardio —— 把界面选项翻译成命令行、把子进程跑起来
+//
+//★这个文件是骨架里**唯一必须按你的 CLI 改写**的地方。改写步骤：
+//   1. 把 EXE_NAME 改成你的工具名（比如 ffmpeg.exe / pandoc.exe / aria2c.exe）；
+//   2. 对照 `你的工具 --help` 重写 buildArgs 的每一行（顺序固定，见下）；
+//   3. 按它的真实输出改写 tag 的关键词（这一步决定日志颜色对不对）；
+//   4. 退出码语义写进 run 的注释（0 成功 / 1 部分失败 / 2 参数错 …）。
+//
+//实测事实（套壳场景通用）：
+//   * 子进程是 64 位也没关系：32 位宿主用 CreateProcess 启动它、读它的管道完全正常，
+//     只有"加载 64 位 DLL"不行（那是 LoadLibrary，套壳不走这条路）；
+//   * 输出编码要显式设 p.codepage，UTF-8 是 65001、GBK 是 936，否则中文全乱；
+//   * p.read() 吃掉 \n 但**保留 \r**，每行都要 stripEol；
+//   * 循环里必须 peekErr(0)，否则 stderr 管道填满后子进程会写阻塞，看起来像"卡死"。
+
+import process.popen;
+import string.args;
+import demo.util;
+
+namespace demo.cli;
+
+//★改成你的可执行文件名
+var EXE_NAME = "mycli.exe";
+
+//子进程输出的编码。★必须和 CLI 实际输出匹配，否则中文全是乱码：
+//   65001 = UTF-8（大多数现代 CLI：Node / Go / Rust / Python 写的）
+//   936   = GBK   （Windows 自带工具与部分老工具：cmd / dir / 一些国产 CLI）
+//
+//`popen.codepage` 的语义是「子进程输出是什么编码」，aardio 负责转成内部 UTF-8。
+//实测三组对照（cmd.exe 输出「中文测试ABC」）：
+//   codepage=65001 → "���Ĳ���ABC"   ✗ 把 GBK 当 UTF-8 解释
+//   codepage=936   → "中文测试ABC"   ✓
+//   codepage=0     → "中文测试ABC"   （等价于按系统 ACP=936 处理）
+//所以别以为"设 65001 更保险"，设错就是这个 CLI 的所有中文都成乱码。
+//用户可以在 config.json 里改 codepage 字段，不必改代码。
+var CLI_CODEPAGE = 65001;
+
+//--------------------------------------------------------------------------
+// 定位 exe：配置里手填的路径 → 程序目录\bin\ → 程序目录\
+//--------------------------------------------------------------------------
+resolve = function(hint){
+	var cands = {};
+	var h = ..string.trim(tostring(hint));
+	if(#h) ..table.push(cands, h);
+
+	var dir = ..demo.util.appDir();
+	..table.push(cands, ..demo.util.join(..demo.util.join(dir, "bin"), EXE_NAME));
+	..table.push(cands, ..demo.util.join(dir, EXE_NAME));
+
+	for(i=1; #cands; 1){
+		if(..demo.util.exists(cands[i])) return ..io.fullpath(cands[i]);
+	}
+	return null, "找不到 " ++ EXE_NAME ++ "：请把它放到程序目录的 bin 子目录下";
+};
+
+//--------------------------------------------------------------------------
+// 参数表。顺序规则：位置参数 → 带值参数（固定顺序）→ 布尔开关（固定顺序）。
+// 固定顺序的价值：同一次操作产生逐字节相同的命令行，日志里的"命令"可以直接粘到 cmd 复现。
+//--------------------------------------------------------------------------
+buildArgs = function(target, opts, outDir){
+	var a = {};
+	var add = function(v){ ..table.push(a, tostring(v)) };
+
+	add(target);                                        //① 位置参数永远第一个
+	if(outDir){ add("-o"); add(outDir) }                //② 带值参数：紧跟值
+	add("--mode");  add(opts.mode == "full" ? "full" : "single");
+	add("--timeout"); add(opts.timeout);
+	add("--retry");   add(opts.retry);
+
+	if(opts.verbose) add("-v");                         //③ 纯开关：不带值
+	return a;
+};
+
+//命令行预览（已转义），写进日志后用户能直接复现
+preview = function(args){
+	return ..string.args.join(args);
+};
+
+//--------------------------------------------------------------------------
+// 输出分级：只决定日志颜色，不决定业务成败
+//★按你的 CLI 输出改写。判定的顺序很重要：
+//   先判"带编号的行"（进度行），再判否定短语，最后才判正向词。
+//   写成"含'完成'就是成功"会把 "失败 0 项" 和 "未完成" 都判错。
+//--------------------------------------------------------------------------
+tag = function(line){
+	if(!line) return "plain";
+	var numbered = ..string.left(line,1) == "[";
+	if(..string.indexOf(line, "失败 0 项")){
+		if(numbered) return "info";
+		return "ok";
+	}
+	if(..string.indexOf(line, "参数错误")) return "err";
+	if(..string.indexOf(line, "错误"))     return "err";
+	if(..string.indexOf(line, "失败"))     return "err";
+	if(numbered) return "info";
+	if(..string.indexOf(line, "完成"))     return "ok";
+	return "plain";
+};
+
+//--------------------------------------------------------------------------
+// 跑一个目标。返回 退出码, 错误信息
+//   onLine(一行文本)    逐行回调（★里面只做攒批，别做耗时操作）
+//   onSpawn(pid)        启动后立刻回调，让上层能"停止"
+//   isStopped()         上层轮询停止标志
+//   codepage            子进程输出编码（可省略，省略时用 CLI_CODEPAGE）
+//
+//★退出码语义按你的 CLI 改写。这里假设 0=成功、非 0=失败。
+//--------------------------------------------------------------------------
+run = function(exePath, args, onLine, onSpawn, isStopped, codepage){
+	var p = ..process.popen(exePath, args);
+	if(!p) return null, "无法启动命令行工具（CreateProcess 失败）";
+
+	if(codepage === null || codepage === 0) codepage = CLI_CODEPAGE;
+	p.codepage = codepage;
+
+	var pid = 0;
+	if(p.process) pid = p.process.id;
+	if(onSpawn && pid) onSpawn(pid);
+
+	var killed = false;
+	while(true){
+		var line = p.read();
+		if(line === null) break;                   //管道关闭 = 子进程输出结束
+		line = ..demo.util.stripEol(line);
+		if(onLine) onLine(line);
+
+		var errText = p.peekErr(0);
+		if(errText && #errText && onLine) onLine(..demo.util.stripEol(errText));
+
+		if(isStopped && isStopped()){
+			killed = true;
+			if(pid) ..process.kill(pid);
+			break;
+		}
+	}
+
+	var done, code = p.process.waitAny(8000);
+	p.close();
+
+	if(killed) return null, "已停止";
+	if(!done)  return null, "等待进程退出超时";
+	return code;
+};
+
+/**intellisense()
+demo.cli = 子进程命令行工具的定位、参数构造与运行。
+demo.cli.resolve(.(提示路径) = 返回 exe 完整路径，找不到返回 null,错误信息。
+demo.cli.buildArgs(.(目标,选项,输出目录) = 构造参数数组。
+demo.cli.preview(.(参数数组) = 生成可直接复现的命令行文本。
+demo.cli.tag(.(一行日志) = 返回 ok/err/info/plain，用于着色。
+demo.cli.run(.(exe路径,参数数组,逐行回调,启动回调,停止判断) = 返回 退出码,错误信息。
+end intellisense**/
