@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -166,7 +166,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 
 完整手册见 `references/gui-styling.md`，可直接复制的可运行样板是
 `assets/styled-gui-skeleton/`（1000×760、50 个控件，已实测：字体 24/24 命中雅黑、
-常态与最大化坐标符合设计基准、三轮最大化/还原无重影）。**不看会返工的九条**：
+常态与最大化坐标符合设计基准、三轮最大化/还原无重影）。**不看会返工的十条**：
 
 | # | 结论 | 依据 |
 | --- | --- | --- |
@@ -179,6 +179,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 7 | **`win.form` 的 `bgcolor` 是 COLORREF（BGR）**，写 `0x1E2A38` 画出来是 RGB(56,42,30)；`bkplus.bgcolor` 反而智能识别 6 位/8 位。改完用 `PIL.getpixel` 采一次标题栏像素 | §2.1，bkplus.aardio:31-36 |
 | 8 | 美化后若出现「缩放/最大化卡住半秒到一秒」：把直绘（`bkplus`）控件的 `setPos` 整体换成只改 `$rect` + `saveScale()` 的闭包，布局末尾补一次 `redrawBackground()`。**只优化自己的布局循环无效** —— 内置 `WM_SIZE` 在 `preadjust` 之前就先把它们逐个调了一遍（`_.aardio:650`）。实测 726→103ms、最大化 995→129ms | §7.7 |
 | 9 | 判性能**只能用外部墙钟**（跨线程 `SetWindowPos` / `SendMessage(SC_MAX)` 是同步的）。内部 `time.performance` 埋点量不到内置 `WM_SIZE` 那段，会得出"已优化到 88ms"的假结论。顺带：`redraw()`/`UpdateWindow()` 不受 `WM_SETREDRAW` 约束 | §7.7 |
+| 10 | **不要 `import fonts.fontAwesome`**：它注册字体后会 `PostMessage(HWND_BROADCAST, WM_FONTCHANGE)`，把用户拖到屏幕外的 mintty 等终端窗口挤回屏幕内（尺寸还会变 1~3px）。改为自己 `AddFontResourceEx(FR_PRIVATE)` + `gdip.privateFontCollection.createFamily` + 塞进 `fonts._privateGdipFamilies` 三件套 | §5.4 |
 
 验证必须走四条（美化的问题肉眼基本发现不了）：`PrintWindow` 截图看形状、**枚举子窗口
 `WM_GETFONT` 看字体名**、`EnumChildWindows` 抓坐标比设计基准、连续 3 轮最大化/还原后逐像素比对。
@@ -212,7 +213,8 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 自动化点击 plus 按钮/复选框"没反应" | plus 不是 native button，**不响应 `BM_CLICK`** | 发 `WM_LBUTTONDOWN` + `WM_LBUTTONUP`，或 `SetCursorPos`+`mouse_event`，见 §4.5 |
 | 复选框/单选显示成实心方块或实心圆，像占位符 | 用了 `\uF0C8`(fa-square) / `\uF111`(fa-circle) 当未选中态 | 换空心字形 `\uF096` / `\uF10C`，选中态 `\uF046` / `\uF192`，见 §5.2 |
 | plus 悬停时圆角突然变方 | `border.hover` 只写了 `color`，漏了 `radius` | 每个状态的 `border` 都把 `radius` 写全 |
-| 字体图标的图标位置是空白/方框，但不报错 | 漏了 `import fonts.fontAwesome;`，`name='FontAwesome'` 回退成系统字体；或该码位不在字体里 | 补 import；用 fontTools 读 TTF cmap 确认码位存在，见 §5.3 |
+| 字体图标的图标位置是空白/方框，但不报错 | 漏了字体注册（`name='FontAwesome'` 回退成系统字体）；或该码位不在字体里；**或自己注册时漏了塞 `fonts._privateGdipFamilies`（plus 走 GDI+，查不到就画空白）** | 用 §5.4 的三件套注册；用 fontTools 读 TTF cmap 确认码位存在，见 §5.3 |
+| **程序一启动，别人家的窗口被挪了位置**（mintty 等终端从屏幕外被挤回屏幕内，尺寸还变 1~3px） | `import fonts.fontAwesome` 在注册字体后 `PostMessage(HWND_BROADCAST, WM_FONTCHANGE)`，向全系统广播"字体列表变了"，终端会重排版并贴回工作区 | 去掉该 import，用 §5.4 的写法自己注册（只加载、不广播）；日记本类不看字体度量的程序不受影响，别因此误判无关 |
 | 状态栏文字变了、颜色不跟着变（一直是上一次的颜色） | `static` 改 `color` 不触发重绘，`text` 的重绘用了旧颜色 | setter 里补 `winform.lblStatus.redraw();`，见 `gui-styling.md` §8 |
 | `winform.minmax` 报 `Attempt to call: null` | `minmax` 是 `win.ui.minmax` 混入到控件属性表的方法，没 import 就没有 | `import win.ui.minmax;` 后再 `winform.minmax(最小宽, 最小高)` |
 | 向右贴边的控件随窗口变大而「往内缩」 | 把 `right=0.016` 当成「右边距 16px」，实际是「父宽度的 1.6%」 | 固定像素边距只能写 `right=1`；小数是比例 |
@@ -257,7 +259,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
 | `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
-| `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、验证四件套 |
+| `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**`fonts.fontAwesome` 的 `WM_FONTCHANGE` 全局广播会把别人窗口挤回屏幕内（§5.4）**、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、验证五件套 |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |

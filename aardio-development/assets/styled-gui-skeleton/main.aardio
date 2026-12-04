@@ -7,7 +7,20 @@
 import win.ui;
 import win.ui.minmax;          //winform.minmax 需要，不 import 是 null
 import win.ui.simpleWindow;    //自绘标题栏（内部已含 shadow + resizeBorder + minmax）
-import fonts.fontAwesome;      //iconStyle 里 name='FontAwesome' 需要它注册字体
+//★图标字体不能用 import fonts.fontAwesome —— 那个库注册字体后会
+//::PostMessage(0xFFFF/*HWND_BROADCAST*/,0x1D/*WM_FONTCHANGE*/,0,0)，
+//向全系统所有顶层窗口广播"字体列表变了"，实测会把用户拖到屏幕外的 mintty
+//等终端窗口强行挪回屏幕内（详见 references/gui-styling.md §5.4）。下面自己注册、不广播。
+import gdi;
+import gdip;
+import gdip.privateFontCollection;
+import fonts;                  //只为复用 fonts._privateGdipFamilies（gdip.family 会先查它）
+var faPath = io.appData("aardio/std/FontAwesome4.7.ttf", $"~/lib/fonts/.res/FontAwesome.ttf");
+if(faPath){
+	::Gdi32.AddFontResourceEx(faPath, 0x10/*_FR_PRIVATE*/, 0);
+	var faFam = gdip.privateFontCollection.createFamily(faPath, "FontAwesome");
+	if(faFam) fonts[["_privateGdipFamilies"]][ faFam.getName() ] = faFam;
+}
 
 /*DSG{{*/
 var winform = win.form(text="美化界面骨架";right=1000;bottom=760;bgcolor=0x1E2A38;border="none";font=LOGFONT(h=-13;name='Microsoft YaHei UI'))

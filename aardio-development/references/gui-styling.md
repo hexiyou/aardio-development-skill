@@ -372,6 +372,8 @@ font=LOGFONT(h=-12;name='FontAwesome')   //在 iconStyle 里指名即可
 `import` 不能省：它负责把字体文件注册到本进程，否则 `name='FontAwesome'` 会回退成系统字体，
 图标位置显示成方框或空白（**不报错**，这是最容易漏的一步）。
 
+**但直接用这个 `import` 有副作用，见 §5.4 —— 只要程序会交付给别人用，就应该用下面那种写法。**
+
 ### 5.2 本项目用到的字形（已用 TTF cmap 解析验证存在）
 
 | 码位 | 名称 | 外观 | 用途 |
@@ -407,6 +409,59 @@ for cp in (0xF096, 0xF046, 0xF10C, 0xF192):
 
 没有 fontTools 就 `pip install fonttools`；也可以 `grep` 库里引用过该码位的官方示例
 （`tools/GUI/fontAwesome.aardio` 有整套对照表）。
+
+### 5.4 ★`import fonts.fontAwesome` 会动别人家的窗口
+
+**症状**：程序一启动，用户故意拖到屏幕外（比如右侧 3/4 在屏幕外）的**终端窗口**
+（mintty、某些 console 类）被强行挪回屏幕内、紧贴边缘，而且尺寸也变了（几百像素
+的位移 + 1~3 像素的尺寸变化）。记事本之类的普通窗口不受影响 —— 这点最容易让人
+误判成"和我的程序无关"。
+
+**根因**：`lib/fonts/_.aardio` 的 `addFamily` 在注册字体后固定执行
+
+```aardio
+::Gdi32.AddFontResourceEx(fontPath, 0x10/*_FR_PRIVATE*/, 0);
+::PostMessage(0xFFFF/*_HWND_BROADCAST*/, 0x1D/*_WM_FONTCHANGE*/, 0, 0);   //★
+```
+
+字体是 `FR_PRIVATE`（**只对本进程可见**，别人根本拿不到），所以第二条广播纯属多余；
+但它确实会送达全系统每个顶层窗口，等于通知所有程序"字体列表变了"。终端类程序收到
+后会重新枚举字体、按新的字符单元重算窗口尺寸，再把自己贴回工作区。
+
+**修法**：自己注册，只加载、不广播。三件事缺一不可：
+
+```aardio
+import gdi;                    //::Gdi32 由它声明（lib/gdi/_.aardio:190）
+import gdip;
+import gdip.privateFontCollection;
+import fonts;                  //复用 fonts._privateGdipFamilies
+
+var path = io.appData("aardio/std/FontAwesome4.7.ttf", $"~/lib/fonts/.res/FontAwesome.ttf");
+if(path){
+	::Gdi32.AddFontResourceEx(path, 0x10/*_FR_PRIVATE*/, 0);                  //① GDI 侧
+	var fam = gdip.privateFontCollection.createFamily(path, "FontAwesome");   //② GDI+ 侧
+	if(fam) fonts[["_privateGdipFamilies"]][ fam.getName() ] = fam;           //③ 塞回缓存表
+}
+```
+
+- ① 给 GDI（`static`/`LOGFONT` 那类）用；
+- ② **`plus` 控件是用 GDI+ 画的**，必须单独建私有字体集合；
+- ③ `gdip.family(name)` 解析字体名时会**先查** `fonts._privateGdipFamilies`
+  （`lib/gdip/family.aardio:18-22`），不塞进去 `plus` 就找不到 FontAwesome，
+  图标会静默变成空白 —— 少了这一步，①② 都白做。
+
+**验证方法**（别只看自己窗口）：把任一窗口 `SetWindowPos` 到屏幕外、记下 rect，
+启动程序后再读一次；再截图确认按钮图标、复选框的未选中/选中两种字形都在。
+
+```python
+u.SetWindowPos(target, 0, sw - 180, 260, 900, 560, 0x0004 | 0x0010)  # 3/4 在屏幕外
+app = subprocess.Popen([exe]); time.sleep(6)
+print(before, after)     # 修复后应完全相同
+```
+
+**推论**：凡是要交付给别人、又用到 `fonts.*` 嵌入字体的 aardio 程序，都该按这个写法。
+同类风险还有 `HWND_BROADCAST` 上的其它消息（`WM_SETTINGCHANGE`、
+`WM_DISPLAYCHANGE`）—— 给自己的库批量改系统状态之前，先想清楚别人会怎么反应。
 
 ---
 
