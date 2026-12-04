@@ -241,7 +241,7 @@ if(s != null and #s > 0){ }
 | `string.gmatch(s, pat)` | 迭代器，逐个给出匹配 |
 | `#s` | 字节长度 |
 | `s ++ t` | 连接（不是 `+`） |
-| `string.replace(s, pat, rep)` | 返回**被替换的次数**，同时原地改 s |
+| `string.replace(s, pat, rep)` | **两个值：新串, 替换次数**（不改原串；实测 `v1,v2 = replace('a\nb\nc','\n','|')` → `"a|b|c" , 2`） |
 | `string.split(s, sep)` | 表 |
 | `string.indexOf(s, sub)` | 子串首位置（纯文本查找，不是模式） |
 
@@ -272,6 +272,24 @@ var port = ..string.trim(..string.right(addr, -sep - 1));
 
 **陷阱三：要纯文本查找就用 `string.indexOf`，不要硬写模式串。**
 解析 `ip:port`、`a=b`、`key=value` 这类配置，`indexOf` + `left/right` 比模式串稳得多。
+
+**陷阱四：`string.replace` 的第二个返回值会「漏」进容器和函数返回值。**
+
+它返回 `(新串, 替换次数)`。`var s = string.replace(...)` 只取第一个，看起来完全正常，
+所以问题只在下面两种写法里突然冒出来：
+
+```aardio
+//✗ push 会收到两个值：表里多出一个数字元素
+table.push(buf, ..string.replace(text,'\n',' '));
+
+//✗ return 会把两个值都带出去，调用方 table.push 时同样多塞一个数字
+var flatten = function(t){ return ..string.replace(t,'\n',' '); };
+```
+
+现象极其隐蔽：本项目日志缓冲里每行后面多一个 `0`（那正是「无匹配，替换 0 次」），
+读侧按行补差时全错位。**一律先赋局部变量，只 return 那个字符串**。
+根因是 aardio 的多值返回会一路透传，`table.push(t, f())` / `return f()` 都不截断；
+凡是「返回多个值」的内置函数（`string.match` 的捕获组同理）都要留意。
 
 **陷阱四：双引号字符串不解释转义 —— `"\r\n"` 是 4 个字符，不是换行。**
 

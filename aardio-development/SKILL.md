@@ -83,6 +83,7 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 | 15 | `try{ … return x … }` 里的 `return` 只结束 try 块，**不返回外层函数** | 函数「什么都没返回」，回调被记成失败；无任何异常日志 |
 | 16 | 双引号字符串**不解释** `\r\n`（`#"\r\n"==4`），要真 CRLF 必须用 `'\r\n'` | 断言恒假、HTTP 报文拼错；打印出来肉眼看是「一样的」 |
 | 17 | 函数实参位置不能写孤立的 `:`（会被当成具名参数），三元要写全 `? :` | 编译期语法错，**脚本零输出、不弹框、日志文件都不建** |
+| 18 | `string.replace(s,pat,rep)` 返回 **(新串, 替换次数)** 两个值；`table.push(t, replace(...))` 与 `return replace(...)` 都会把次数一起带出去 | 容器里莫名多出数字元素（典型：日志每行后面多一个 `0`），按行解析全错位 |
 
 ## 第 3 步：调用 Win32 / COM 的标准姿势
 
@@ -197,6 +198,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 工作线程里 `io.exists` 为 false | 线程基准目录不同 | 界面线程读好内容，经总线/参数传入 |
 | 首页 404，或日志里出现 `/main.aardio`、`/screen/main.aardio` | 服务端会给**任何以 `/` 结尾**的路径补默认文档（默认 `main.aardio`，设 `defaultDocument = null` 也照补，因为 `x : "main.aardio"` 把 null 当缺省） | 在路由函数开头归一化：`/main.aardio`→`/`，`*/main.aardio`→`*/`；别在每条路由里写变体 |
 | 打包后读不到 `web/`、首页白屏 | 运行时用 `/web/...` 读文件，但发布后"应用程序基准目录"变成 EXE 目录 | 改用 `$` 编译期内嵌；库内资源用 `$"?~/lib/<name>/web/..."`；该目录设 `embed="false"` 避免重复嵌入 |
+| 容器/日志里每行后面多一个 `0`，或有数字元素混进字符串列表 | `string.replace` 返回 `(新串, 次数)` 两个值，被 `table.push` / `return` 一起带出去了 | 先赋值给局部变量，只把新串 return；见 `language-pitfalls.md` 陷阱四 |
 | 脚本一行日志都没写，IDE 进程直接消失 | 很可能是无限递归（典型：实例方法与静态成员同名，静态版覆盖后方法又调"自己"） | 实例方法换名（如 `getStats`）；本地复现时先怀疑爆栈，别怀疑环境 |
 | 传给 python/curl 的 `/xxx` 参数变成了 `C:/...` | Git Bash（MSYS）把以 `/` 开头的参数当本地路径转换，不是程序的问题 | `MSYS_NO_PATHCONV=1 cmd ...`，或在程序里补前导斜杠 |
 | `string.match` 匹配不到含 `:` `.` 的字符串 | 模式串里 `.` 是任意字符、**`:` 是多字节字符（中文）**，不是冒号/点 | 纯文本查找改用 `string.indexOf` + `left/right` |
@@ -249,6 +251,11 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 日志框只显示一部分内容 / 越跑越卡 | `appendText` 次数太多（逐行追加比攒批慢 20 倍）；或文本无限膨胀 | 同色行合并成一次 `appendText`；超限整体清空；见 `cli-wrapper-gui.md` §8 |
 | 界面日志只有开场白、进度不动，但**日志文件内容是完整的** | 工作线程 `post` 了消息但界面没订阅：漏了 `cmd.wcLog = wcLog` 那几行 | 补 `thread.command(winform)` + 三个赋值，且要在起线程之前；见 `cli-wrapper-gui.md` §7.1.1 |
 | 子进程输出中文变 `��ʼ����` | `p.codepage` 和 CLI 实际输出编码不匹配（语义是"子进程输出是什么编码"） | UTF-8 用 65001、GBK 用 936、跟随系统用 0；实测对照见 §4.0 |
+| exe 旁边凭空多出一整棵 `Users\Administrator\...` 目录树；`io.exist("\...")` 直接抛 `预期:value` | **`io.splitpath()` 的 `path` 不含盘符**：`"C:\a\b\x.log"` → `drive="C:"` + `path="\a\b\"`；开头那个 `\` 被当成「相对当前目录」，cwd 在 `dist` 时就建到 `dist\Users\...` 去了 | 拼回盘符：`if(#sp.drive && string.left(dir,1)==string.char(92)) dir = sp.drive ++ dir;`；顺带记住 splitpath **没有 `file` 键**，程序名要用 `name ++ ext` |
+| 编译报 `预期:')'`、`靠近:'\'`，行号指向**毫不相干**的后面某行 | 引号串里写了 `'\'`：反斜杠把后面的引号转义掉，字符串一路吃到下一行才闭合，报错行只是"崩在这里" | 反斜杠一律 `string.char(92)`；双/单引号串都不处理反斜杠转义（`"\r\n"` 是 4 字符） |
+| 数组字面量报 `预期:'}'` | 相邻字符串之间漏了分号：`{ "a" "b" }` | 写 `{ "a"; "b" }` |
+| 解析命令行参数时"未知项"数量对不上、`argv[0]` 取到 null | **手写表字面量是 1 基，`string.cmdline` 的结果是 0 基**，同一个数组两种基址 | 先判基址：`var base = 1; if(type(argv[0])=="string") base = 0;` |
+| 点了关闭按钮程序直接退出 / 最小化没进托盘 | `onClose` 与 `onMinimize` 的返回值语义**相反**：`onClose` 返回 `false` 才取消关闭，`onMinimize` 返回 `true` 才取消默认最小化 | 托盘常驻要两个都写；托盘回调消息固定 `0xACCF`（按 lParam 分发 `0x202`/`0x205`），弹菜单前必须 `win.setForeground(hwnd,true)` |
 
 ## 资源索引
 
