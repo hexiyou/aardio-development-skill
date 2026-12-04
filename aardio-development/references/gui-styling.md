@@ -641,6 +641,94 @@ winform.show();
 - 重排函数里再兜一层 `if(W < 1000) W = 1000`，防止某些机器 `WM_SIZE` 送来的是外框尺寸；
 - 上限不用管，所有「吃中间」的控件都会自然撑开。
 
+### 7.7 ★缩放/最大化的卡顿：换掉直绘控件的 `setPos`
+
+美化之后最常见的新问题：拖边框改尺寸、点最大化，窗口**停住半秒到一秒**才动。
+实测数据（1000×760 窗口、8 个 `bkplus` 卡片、40 多个普通控件）：
+
+| 做法 | 改尺寸 | 最大化 | 还原 |
+| --- | --- | --- | --- |
+| 什么都不做 | 726ms | 995ms | 958ms |
+| 布局末尾统一刷新 + `WM_SETREDRAW` 冻结 | 697ms | — | — |
+| **再替换直绘控件的 `setPos`** | **103ms** | **129ms** | **124ms** |
+
+#### 根因
+
+`bkplus` 是直绘控件（**没有窗口句柄**，`ctrl.hwnd` 为 null），它的 `setPos` 实现是：
+
+```
+show(false) → 改矩形 → show(true)
+```
+
+这两步最终都走 `redrawBackground()` = `background.update()` + `UpdateWindow()`，
+也就是**每移动一次触两次整窗同步重绘**。8 片卡片 = 16 次整窗重绘，这才是开销来源。
+
+更要命的是：这 16 次里有 8 次**不在你的代码里**。`lib/win/ui/_.aardio` 的 `WM_SIZE`
+处理会先遍历 `_onlyDirectDrawBackground`，对每个直绘控件调一遍原生 `setPos`（`:650`），
+然后才轮到 `preadjust`（`:697`）。**所以只优化自己的布局循环是没用的**（上表第二行
+就是证据：改了自己的代码，726 → 697，等于没动）。
+
+#### 改法
+
+在 `preadjust` 之前，把直绘控件的 `setPos` 整体换成一个「只改矩形」的闭包：
+
+```aardio
+//形参必须是 ctrl，不能用 this —— 覆盖之后 this 不再绑定到这个控件实例
+var fastSetPosOf = function(ctrl){
+	return function(x, y, cx, cy){
+		if(cx !== null && cy !== null){
+			ctrl.$rect.setPos(x, y, cx, cy);
+			ctrl.saveScale();          //★漏了这句，多轮缩放后 $rect 与内部比例会失配
+		}
+	};
+}
+var bkList = { winform.bgBody; winform.lineFooter; winform.cardSites; winform.cardOpts;
+	winform.cardLog; winform.barSites; winform.barOpts; winform.barLog };
+for(i = 1; #bkList; 1){ bkList[i].setPos = fastSetPosOf(bkList[i]); }
+```
+
+然后**在布局末尾补一次统一刷新**（否则卡片停在旧背景上）：
+
+```aardio
+::SendMessageInt(winform.hwnd, 0x000B, 1, 0);   //WM_SETREDRAW = true
+winform.redrawBackground();
+```
+
+#### 附带一条：`WM_SETREDRAW` 冻结是防闪，不是提速
+
+布局的起手 `::SendMessageInt(winform.hwnd, 0x000B, 0, 0)` + 收尾置 1，实测对总耗时
+几乎没有贡献（726 → 697），它的价值是把「40 多个控件逐个移动」的中间态藏起来，
+避免肉眼看到一闪。**为了提速而加它是白费力气**；为了观感可以留。
+
+注意 `redraw()` / `UpdateWindow()` 这类同步绘制**不受 `WM_SETREDRAW` 约束**，所以
+冻结期间 `bkplus` 的原生 `setPos` 照样重绘 —— 这解释了为什么上表第二行没效果。
+
+#### 计时方法（别用内部埋点判胜负）
+
+内部埋点（`time.performance.tick()`）只能量到 `preadjust` 自己的时间，量不到内置
+`WM_SIZE` 里那段遍历 —— 会得出「已经优化到 88ms」的错误结论，而外部视角仍是 700ms。
+**判据必须用外部墙钟**：
+
+```python
+t = time.perf_counter()
+u.SetWindowPos(win, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+print((time.perf_counter() - t) * 1000)      # 跨线程 SetWindowPos 是同步的
+```
+
+最大化/还原用 `SendMessageW(win, 0x0112, SC_MAX|SC_REST, 0)`（`PostMessage` 是异步的，
+量不到）。多跑 12 轮看**是否逐次恶化**：没优化时是 482 → 883 递增，优化后稳定在 103 左右。
+
+#### 别把「字体平滑差异」误判成重影
+
+优化后截图对比会发现「最大化→还原」前后有 2% 左右的像素差异，很像是重影。判定方法：
+
+1. **控制实验**：同一静止窗口连拍两张，差异必须是 0（否则是截图噪音）；
+2. 像素差异为 0 之后，再拿**未优化的基线版本**跑同一脚本，比较差异像素数。
+
+本项目实测两者都是 **17138 像素（2.25%）**，完全相同 —— 说明是 ClearType 亚像素
+渲染在还原后开关状态不同导致的字体平滑差异，与布局无关。**先把基线数字拿到手，
+再去怀疑自己的改动**。
+
 ---
 
 ## 8. 日志与状态栏配色（COLORREF）
@@ -676,9 +764,9 @@ var setStatus = function(text, color){
 
 ---
 
-## 9. 验证：四件事都要做
+## 9. 验证：五件事都要做
 
-美化的问题**几乎都无法靠眼睛发现**（发虚、1px 残影、贴边差 2px）。固定跑这四项：
+美化的问题**几乎都无法靠眼睛发现**（发虚、1px 残影、贴边差 2px、卡顿几百毫秒）。固定跑这五项：
 
 1. **截图（常态 + 最大化 + 连续 3 轮最大化/还原）**
    用 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` 抓，而不是屏幕截图 ——
@@ -689,6 +777,9 @@ var setStatus = function(text, color){
    与设计基准逐项比。宁可写脚本，不要目测。
 4. **功能回归**：美化只改外观，行为不能变。点击类测试记住 **plus 不吃 `BM_CLICK`**，
    要走真实鼠标消息；否则会把「控件正常」误判为「交互坏了」。
+5. **耗时**（`verify_layout.py perf 12`）：用外部墙钟量「连续 12 次改尺寸 + 最大化 + 还原」。
+   改尺寸若稳定在 100ms 上下为正常；出现 400~900ms 或**逐次恶化**，说明直绘控件没走
+   快速路径，见 §7.7。**不要用内部埋点判胜负** —— 量不到内置 `WM_SIZE` 那段。
 
 像素级比对的小技巧（判断残影）：
 
@@ -725,6 +816,8 @@ print("差异像素", diff, "/", a.size[0] * a.size[1])
 - [ ] `static` 的 `bgcolor` = 所在卡片色
 - [ ] 状态栏/日志的 setter 在改 `color` 后补了 `redraw()`
 - [ ] DSG 里没有 `anchors`；布局在 `winform.preadjust` 里，首帧手动调一次
+- [ ] 直绘（`bkplus`）控件的 `setPos` 已换成只改 `$rect`+`saveScale()`，末尾统一刷新（§7.7）
 - [ ] `winform.minmax(设计宽, 设计高)`（高度含 48）
 - [ ] 字体枚举 100% 雅黑；**连续 3 轮最大化/还原**无残影；两种尺寸坐标与设计一致
+- [ ] `verify_layout.py perf` 显示改尺寸 ≤150ms、最大化 ≤200ms，且不逐次恶化
 - [ ] 发布 exe 后**单独复制到空目录**跑一遍（确认字体/图标不依赖 IDE 环境）

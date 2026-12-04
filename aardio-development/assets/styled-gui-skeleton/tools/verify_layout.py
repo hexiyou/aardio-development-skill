@@ -2,12 +2,13 @@
 """aardio 美化界面的验收工具（Windows / Python 3 + Pillow）。
 
 美化的问题几乎都无法靠眼睛发现：文字发虚、1px 残影、贴边差 2px。
-这个脚本把四件事做完：
+这个脚本把五件事做完：
 
     python verify_layout.py shot  out.png [--max|--restore]   截图（PrintWindow，不怕被遮挡）
     python verify_layout.py fonts                            枚举所有子窗口字体，非雅黑的列出来
     python verify_layout.py rects                            打印每个控件在客户区里的坐标
     python verify_layout.py rounds 3 out_prefix              连续 3 轮最大化/还原 + 逐像素比对
+    python verify_layout.py perf 12                          外部墙钟量缩放/最大化耗时
 
 配套说明见 references/gui-styling.md §6、§9。
 
@@ -228,6 +229,50 @@ def cmd_rounds(win, n, prefix):
     return 0
 
 
+def cmd_perf(win, n=12):
+    """外部墙钟量缩放/最大化耗时 —— 唯一可信的口径。
+    内部 time.performance 埋点量不到内置 WM_SIZE 那段遍历，会给出假结论。
+    跨线程 SetWindowPos / SendMessage(SC_MAX) 都是同步的，可以量到真实处理耗时。
+    判据：改尺寸稳定在 100ms 上下为正常；逐次恶化（400→900）说明直绘控件没走快速路径。"""
+    hide_ide(win)
+    u.ShowWindow(win, SW_RESTORE)
+    time.sleep(1.0)
+    SWP = 0x0002 | 0x0004 | 0x0010      # NOMOVE | NOZORDER | NOACTIVATE
+    SC_MAX, SC_REST = 0xF030, 0xF120
+
+    def stat(ts, label):
+        s = sorted(ts)
+        print(f"{label} 平均 {sum(ts)/len(ts):.0f}ms  中位 {s[len(s)//2]:.0f}ms  最大 {max(ts):.0f}ms")
+        print("    逐次: " + " ".join(f"{x:.0f}" for x in ts))
+
+    # 预热一次，不计入
+    u.SetWindowPos(win, 0, 0, 0, 1000, 760, SWP)
+    time.sleep(0.6)
+
+    ts = []
+    for i in range(n):
+        t = time.perf_counter()
+        u.SetWindowPos(win, 0, 0, 0, 1000 + (i + 1) * 60, 760 + (i + 1) * 20, SWP)
+        ts.append((time.perf_counter() - t) * 1000.0)
+        time.sleep(0.35)
+    stat(ts, "[改尺寸]")
+
+    u.PostMessageW(win, 0x0112, SC_REST, 0)
+    time.sleep(1.0)
+    tmx, trs = [], []
+    for _ in range(4):
+        t = time.perf_counter(); u.SendMessageW(win, 0x0112, SC_MAX, 0)
+        tmx.append((time.perf_counter() - t) * 1000.0); time.sleep(1.2)
+        t = time.perf_counter(); u.SendMessageW(win, 0x0112, SC_REST, 0)
+        trs.append((time.perf_counter() - t) * 1000.0); time.sleep(1.2)
+    stat(tmx, "[最大化]")
+    stat(trs, "[还原]")
+    print("\n参考（1000×760 / 8 片 bkplus 卡片 / 40+ 控件）：")
+    print("  未优化   改尺寸 726ms  最大化 995ms  还原 958ms")
+    print("  已优化   改尺寸 103ms  最大化 129ms  还原 124ms")
+    return 0
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -257,6 +302,9 @@ def main():
         n = int(args[0]) if args else 3
         prefix = args[1] if len(args) > 1 else "round"
         return cmd_rounds(win, n, prefix)
+    if cmd == "perf":
+        n = int(args[0]) if args else 12
+        return cmd_perf(win, n)
 
     print(__doc__)
     return 2

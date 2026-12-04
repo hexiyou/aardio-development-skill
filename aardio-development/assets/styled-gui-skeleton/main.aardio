@@ -308,8 +308,28 @@ var placeAt = function(ctrl, x, y, w, h){
 	ctrl.setPos(math.floor(x), math.floor(y), math.floor(w), math.floor(h));
 }
 
+//把 bkplus（无窗口句柄的直绘控件）的 setPos 换成「只改矩形」。
+//原生 setPos = show(false) -> 改矩形 -> show(true)，每次触两轮整窗同步重绘；
+//而内置 WM_SIZE 在调 preadjust 之前就会对它们逐个调一遍（_.aardio:650），
+//只优化下面自己的布局循环没用。实测改尺寸 726ms -> 103ms，详见 §7.7。
+//形参必须是 ctrl：覆盖后 this 不再绑定到控件实例。
+var fastSetPosOf = function(ctrl){
+	return function(x, y, cx, cy){
+		if(cx !== null && cy !== null){
+			ctrl.$rect.setPos(x, y, cx, cy);
+			ctrl.saveScale();
+		}
+	};
+}
+var bkList = { winform.bgBody; winform.lineFooter; winform.cardLeft; winform.cardRight;
+	winform.cardLog; winform.barLeft; winform.barRight; winform.barLog };
+for(i = 1; #bkList; 1){ bkList[i].setPos = fastSetPosOf(bkList[i]); }
+
 winform.preadjust = function(cx, cy, wParam){
 	if(!cx || !cy) return;                  //show() 之前的 0 尺寸消息忽略
+
+	//布局期间冻结父窗口绘制：避免 40 多个控件逐个移动时旧位置短暂暴露（防闪，不为提速）
+	::SendMessageInt(winform.hwnd, 0x000B, 0, 0);   //WM_SETREDRAW = false
 
 	var W = cx; if(W < 1000) W = 1000;      //小于设计尺寸就按设计排（minmax 也会兜底）
 	var H = cy; if(H < 760)  H = 760;
@@ -402,6 +422,10 @@ winform.preadjust = function(cx, cy, wParam){
 	//—— 底部条 ——
 	placeAt(winform.btnClearLog, 24,  H - 38, 120, 30);
 	placeAt(winform.lblStatus,   240, H - 36, W - 24 - 240, 24);
+
+	//直绘控件跳过 show/hide 之后，要在这里统一刷一次（否则卡片停在旧背景上）
+	::SendMessageInt(winform.hwnd, 0x000B, 1, 0);   //WM_SETREDRAW = true
+	winform.redrawBackground();
 }
 
 //首帧：show() 之前手工排一次，否则会先看到 DSG 坐标闪一下
