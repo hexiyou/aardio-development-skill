@@ -96,6 +96,63 @@ u32.SendMessageW(hwndBtn, 0x00F5, 0, 0)    #BM_CLICK 真实点击
 
 比"人工点一下"可靠，也比模拟键盘鼠标简单（不依赖窗口是否在最前）。
 
+## GUI 点击/读字的五个陷阱（aardio-BatchReplace 实测）
+
+**1）读别的进程的 Edit 只能用 `WM_GETTEXT`。** `GetWindowTextLengthW` / `GetWindowText` 对**跨进程的
+Edit** 返回 0 / 空字符串（Static、Button 反而读得到，因为它们的文字就是窗口标题）。踩过一次：
+表单明明填上了，测试却读到 `''`，白查一轮"为什么选中不填充"。
+
+```python
+n = u32.SendMessageW(h, 0x000E, 0, 0)          # WM_GETTEXTLENGTH
+buf = ctypes.create_unicode_buffer(n + 1)
+u32.SendMessageW(h, 0x000D, n + 1, buf)        # WM_GETTEXT
+```
+
+**2）点击方式要分控件类型：**
+
+| 控件 | 有效做法 |
+| --- | --- |
+| aardio `plus` / `bkplus`（类名 `AAPicturePlus2`） | `PostMessage(WM_LBUTTONDOWN 0x0201)` + `WM_LBUTTONUP 0x0202`，lParam = `(y<<16)|x`（相对该控件客户区） |
+| 原生 Button（含 MessageBox 的按钮） | `SendMessage(BM_CLICK 0x00F5)` |
+| `#32770` 对话框（msgbox、文件对话框） | 改值用 `WM_SETTEXT` 写内部 Edit；关框用 `PostMessage(dlg, WM_COMMAND, 1, hBtn)`（IDOK）。**`BM_CLICK` 对 shell 文件对话框无效** |
+
+`winform.msgbox` 就是标准 `#32770`，`EnumWindows` 按标题能找到，按钮文字是 `是(&Y)` / `否(&N)` / `取消`，
+可以按前缀匹配后 `BM_CLICK`。
+
+**3）shell 文件对话框会记住上次浏览的目录。** 你传 `initialDir` 只是"建议值"，用户/上次会话去过的
+目录会覆盖它 —— 所以自动化测试里"文件应该出现在 CWD"的断言往往假失败。稳妥做法：不猜路径，
+**从程序自己的日志/状态栏里把返回的路径读回来**（日志里让它打印 `已导出 …：<path>`）；
+输入文件名用 `WM_SETTEXT` 写**绝对路径**，别只写 basename。
+
+**4）listview 有两个真坑（会直接影响用户，不只是测试）：**
+
+- `onSelChanged` 的类内条件是 `if( !!selected != !!(nm.uOldState & 3) )`，把 `LVIS_FOCUSED` 也算进去了。
+  "点一行"是「先聚焦、后选中」两步，第二步 `new=SELECTED(2)` / `old=FOCUSED(1)` 两侧都为真 →
+  **事件被吃掉，表单永远不填充**（键盘首次选中同样中招）。改用 `onItemChanged` 自己精确判断：
+
+  ```aardio
+  winform.lstRules.onItemChanged = function(item, subItem, nm){
+      if(!nm || item === null || item < 1) return;
+      if(!(nm.uChanged & 8/*_LVIF_STATE*/)) return;
+      if(!(nm.uNewState & 2/*_LVIS_SELECTED*/)) return;
+      if(nm.uOldState & 2/*_LVIS_SELECTED*/) return;
+      loadFormFromRow(item);
+  }
+  ```
+- `lv.items = rows` 里的 `rows.checked = {…}` **只是设状态图像**；没开样式时画不出勾选框，
+  表现是"启用列一片空白"。必须显式 `lv.checkbox = true`（同时带上 `LVS_EX_FULLROWSELECT`，
+  点行任意位置都能选中）。
+
+**5）无边框窗口的最大化：** `PostMessage(WM_SYSCOMMAND, SC_MAXIMIZE)` 对 `border="none"` 的窗口
+可能完全无效，测布局要**真点标题栏按钮**。按钮位置由 `simpleWindow` 的 `marginRight` 推出：
+`close`（right=0）、`max`（right=width）、`min`（right=2×width），另一个 `titlebarTopmost` 默认
+`visible=false` 但**仍会被 `EnumChildWindows` 枚举到**（容易误判成"多了一个空按钮"）。
+
+**布局体检优于肉眼看图。** 逐控件 `GetWindowRect`（转成父客户区坐标）后：
+① 越界（`x+w > clientW`）；② 文字被裁 —— 用控件自己的字体 `DrawText(DT_CALCRECT|DT_WORDBREAK)`
+量出所需高度，比控件高度大 3px 就报警；③ 交互控件两两重叠。这套检查在 BatchReplace 上抓到
+"标签只差 2px 就断行"和"底部按钮只剩 6px 边距"，都是截图上看不出来的。
+
 ## 组合脚本：一次调用跑完
 
 服务进程是脚本起的子进程，**shell 一结束就被回收**，所以「起服务」和「跑检查」
@@ -187,5 +244,8 @@ python test/probe_stream.py 8091 screen/stream                        # 让脚�
 - [ ] 独立探针输出 `RESULT: OK`
 - [ ] 无头截图里能看到预期画面
 - [ ] GUI 按钮真实点击后状态栏/统计有变化，再点一次能停
+- [ ] 列表/表格类控件：点一行能选中，并把内容填进下面的表单（`onSelChanged` 不可靠，见陷阱 4）
+- [ ] 勾选框列真的画得出来（`lv.checkbox = true`），勾选后设置真的落盘
+- [ ] 最大化 / 还原各一次，无控件越界、无重影（`DT_CALCRECT` 体检 ALL OK）
 - [ ] 关闭窗口后进程消失、端口释放
 - [ ] 发布后的 exe 在**空目录**里功能正常（资源已内嵌）

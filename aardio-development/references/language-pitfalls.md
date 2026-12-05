@@ -558,7 +558,16 @@ if(v === null or v === undefined){ v = default } else { out[k] = v; }
 
 // ✓ 只想「空就换默认」，明确知道 0 也算空时，才用 :
 var ms = opt.timeoutMs : 3000;
+
+// ✓ UI 状态开关（checked / disabled）同样别写 x ? 0 : 1，统一走一个转换函数
+var b2i = function(b){ if(b) return 1; return 0; }
+tab.checked = b2i(idx == 1);      //✗ 写成 idx==1 ? 1 : 0 好像没事，反过来 idx==1 ? 0 : 1 恒为 1
+btnStop.disabled = b2i(!running); //✗ 写成 running ? 0 : 1 → 恒为 1，按钮永远灰着
 ```
+
+已踩过的两个症状，都出自同一个 `? 0 : 1`：**分页/页签按钮两个同时高亮**（另一个本该
+`checked = 0`，实际拿到 1），**「停止」按钮在运行中始终不可点**。这类"界面状态不对"的
+bug 不会报错，只能靠读回控件状态或采样截图发现（见 `references/verification.md`）。
 
 排查特征：**日志/统计全对，但某一个字段的值恰好等于默认值**。
 第一位怀疑对象就是这里；用 `tostring()` 打印前后值，或直接读出来比较。
@@ -942,3 +951,56 @@ tostring(winform.logBox.getLength())
 - **任何「包了 raw API 的库函数」，调用后先赋值再使用**，别直接嵌套；
 - 判断方法：打开库源码，看里面有没有 `{...}` 结构体实参——有就一定会多返回一个；
 - 同类可疑函数：`getLength` / `getTextRange` / `getCharformat` 等一切带结构体的 getter。
+
+## 31. 事件名按控件不同：combobox 是 `onSelChange`，`onSelChanged` 静默失效
+
+控件的通知消息靠 `_commandFuncnames` 表映射成回调名，**名字写错不会报错，只是永远不触发**。
+`combobox` 的映射（`lib/win/ui/ctrl/combobox.aardio:44`）：
+
+```aardio
+this._commandFuncnames = {
+    [1/*_CBN_SELCHANGE*/]="onSelChange";
+    [3/*_CBN_SETFOCUS*/] ="onFocusGot";
+    [4/*_CBN_KILLFOCUS*/]="onFocusLost";
+    [5/*_CBN_EDITCHANGE*/]="onEditChange";
+}
+```
+
+只认 `onSelChange`。`onSelChanged` 是 **listview / treeview / explorer / grid** 才有的名字
+（`listview.aardio:1324` 处才有 `onSelChange = onSelChanged` 的反向别名）。写成 `onSelChanged`
+→ 赋值成功、代码看着"有处理"、点下拉毫无反应，靠 self-test 或 e2e 才会发现。
+
+对照表（写之前先查 `_commandFuncnames` 与 `metaProperty` 里的别名）：
+
+| 控件 | 选中/内容变化 | 失焦 | 说明 |
+| --- | --- | --- | --- |
+| `combobox` | `onSelChange` | `onFocusLost`（`onKillFocus` 是别名） | 无 `onSelChanged` |
+| `listbox` | `onSelChange` | — | 同上 |
+| `edit` | `onChange` | `onFocusLost`（`onKillFocus` 是别名） | — |
+| `listview` | `onSelChanged` / `onItemChanged` / `onCheckedChanged` | — | 名字带 d |
+| `treeview` | `onSelChanged` | — | 名字带 d |
+
+自查命令：
+
+```bash
+grep -n "_commandFuncnames" -A6 <aardio>/lib/win/ui/ctrl/<控件>.aardio
+grep -rn "onSelChanged" <aardio>/lib/win/ui/ctrl/metaProperty/_.aardio   # 有无别名
+```
+
+## 32. `EM_SETCUEBANNER` 可以用，但带指针的消息不能跨进程发
+
+给文本框加"空时灰字提示"是有现成 API 的：`winform.edtExt.setCueBannerText("提示", false)`
+（`lib/win/ui/ctrl/edit.aardio:159` → `SendMessage(hwnd, 0x1501, alwaysShow, s)`）。
+第二个参数为真时始终显示，默认只在失焦且为空时显示——所以它天然适合「留空 = 全部文件」这类
+默认语义。XP 不支持该消息但调用不报错。
+
+反过来，**测试脚本从别的进程发带结构体/指针的消息会直接把目标进程打崩**：
+
+```python
+# ✗ 跨进程不可用：lParam 是本进程的指针，目标进程解引用就是 AV
+user32.SendMessageW(logbox, 0x04DE, 0, ctypes.byref(POINT(0, 0)))   # EM_SETSCROLLPOS
+```
+
+只有被系统"编组"的消息（`WM_GETTEXT` / `WM_SETTEXT` / `CB_GETLBTEXT` 等）才跨进程安全；
+纯数值参数的消息（`WM_VSCROLL` / `CB_SETCURSEL` / `WM_KEYDOWN`）也安全。
+
