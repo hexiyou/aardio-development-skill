@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、**停止后按钮仍灰/进度条不回零**、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -84,6 +84,7 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 | 16 | 双引号字符串**不解释** `\r\n`（`#"\r\n"==4`），要真 CRLF 必须用 `'\r\n'` | 断言恒假、HTTP 报文拼错；打印出来肉眼看是「一样的」 |
 | 17 | 函数实参位置不能写孤立的 `:`（会被当成具名参数），三元要写全 `? :` | 编译期语法错，**脚本零输出、不弹框、日志文件都不建** |
 | 18 | `string.replace(s,pat,rep)` 返回 **(新串, 替换次数)** 两个值；`table.push(t, replace(...))` 与 `return replace(...)` 都会把次数一起带出去 | 容器里莫名多出数字元素（典型：日志每行后面多一个 `0`），按行解析全错位 |
+| 19 | `process.kill(pid)` 内部是 `TerminateProcess(handle, 0)`，**被杀进程的退出码正好是 0**；且 kill 后 `p.read()` 直接返回 null，读循环里的停止检查根本走不到 | 点了"停止"、进程也确实死了，上层却把这一站记成"成功"，状态栏报"成功 1 个"。循环退出后要再查一次停止标志，见 `cli-wrapper-gui.md` §9.1 |
 
 ## 第 3 步：调用 Win32 / COM 的标准姿势
 
@@ -265,7 +266,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
 | `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
 | `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
-| `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
+| `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断（kill 退出码是 0、收尾要把进度条与计数一起复位，§9.1/§9.2）、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
 | `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**`fonts.fontAwesome` 的 `WM_FONTCHANGE` 全局广播会把别人窗口挤回屏幕内（§5.4）**、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、验证五件套 |
 | `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |

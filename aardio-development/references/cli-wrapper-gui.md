@@ -313,6 +313,11 @@ run = function(exePath, args, onLine, onSpawn, isStopped, codepage){
 	var done, code = p.process.waitAny(8000);   //坑 4
 	p.close();
 
+	//★ 循环之后必须再查一次停止标志，见 §9.1：
+	//  kill 生效时 p.read() 直接返回 null 跳出循环，上面那次检查根本走不到，
+	//  而 TerminateProcess(handle,0) 的退出码正好是 0 —— 会被当成"本站成功"。
+	if(!killed && isStopped && isStopped()) killed = true;
+
 	if(killed) return null, "已停止";
 	if(!done)  return null, "等待进程退出超时";   //坑 5
 	return code;
@@ -788,6 +793,10 @@ var n = winform.logBox.getLength();
 
 ## 9. 停止与中断
 
+> 两个必踩点先提醒：**界面「停止」按钮很可能因为 `on ? 0 : 1` 一直是灰的**
+> （aardio 三元真分支不能是假值，见 `language-pitfalls.md` §18）；
+> **被 kill 的进程退出码是 0**，会被误判成"本站成功"（见 §9.1）。
+
 停止要分两层，缺一层体验就错：
 
 ```aardio
@@ -810,6 +819,69 @@ stop = function(){
 
 另外 `kill` 之后 `waitAny` 仍要调用，否则句柄泄漏；`cli.run()` 里的 `waitAny(8000)`
 顺便把退出码取走，`p.close()` 再回收管道。
+
+### 9.1 杀掉的进程退出码是 0 —— 别拿它当"成功"
+
+`process.kill(pid)` 的实现是 `this.suspend(); this.terminate(exitcode)`，
+而 `terminate(exitcode = 0)` 走到 `TerminateProcess(handle, 0)`
+（`lib/process/_.aardio:203-213`）。**所以被我们杀掉的 CLI，退出码就是 0**，
+和"任务全部成功"完全同码。
+
+叠加上停止检查的时序问题就更隐蔽：
+
+```
+读循环里：每读到一行才查一次 isStopped()
+kill 生效 → p.read() 返回 null → 直接 break（没走到那次检查）
+→ killed 仍是 false → 返回 code 0 → 上层记成"本站完成 +1"
+```
+
+实测现象：点了停止，进程确实死了，状态栏却报"成功 1 个"，用户完全无法理解。
+两处都要改：
+
+```aardio
+//① cli.run：循环退出后再查一次（见 §4.1 末尾那行）
+if(!killed && isStopped && isStopped()) killed = true;
+
+//② 工作线程：主动中断不要计入失败，否则收尾变成"成功 0 个，失败 1 个"，看着像出错
+if(err){
+	if(err == "已停止"){ stopped = true; emit("dim", "· 本站已中断（不计入失败）"); break }
+	failCount = failCount + 1; fail("× 本站未完成：" ++ err);
+}
+```
+
+反过来，如果上层想用退出码区分「被杀」和「完成」，可以自己传非 0：但 `process.kill(pid)`
+这个便捷函数**没有 exitcode 形参**，只能改调 `process(pid).kill(1)`。
+更省事的做法就是上面这条「停止标志优先于退出码」，代价是用户点停止时这一站刚好自己
+跑完会被记成"已停止"少数一个成功项 —— 宁可少报成功，也不要谎报成功。
+
+另外 plus 控件（自绘）改 `disabled` **不会自动重绘**，置灰后补一次 `redraw()`，
+否则按钮视觉上还停在上一次的状态，和"点了没反应"长得一模一样。
+
+### 9.2 收尾时所有「活着的迹象」要一起复位
+
+停止最容易漏的不是杀进程，而是**界面上的残留状态**。实测：按钮已经变灰、状态栏已经
+写"已停止"，但进度条还横在 2/40 的位置，用户第一反应是「没停干净，它还在跑」。
+
+| 控件 | 跑完 | 停止 / 崩溃 | 为什么 |
+| --- | --- | --- | --- |
+| 进度条 `pos` | 拉到 `max` | **0** | 停在半途 = "还在跑"的视觉信号 |
+| 计数标签 `N / M` | 停在 `M / M` | **"0 / 0"** | 和进度条同进退，别只清一个 |
+| 开始 / 停止按钮 | 开始可用、停止置灰 | 同左 | 由 `setRunning(false)` 统一处理 |
+| 已完成数量 | 写进状态栏文字 | 同左 | "已停止：成功 2 个，失败 0 个" |
+
+抽一个函数，**每个收尾入口都调它**——这是关键，因为收尾入口不止一个：
+
+```aardio
+var resetProgress = function(){
+	winform.progress.pos = 0;
+	winform.lblProgress.text = "0 / 0";
+}
+//① wcDone 里 res.stopped / res.crash
+//② wcDone 的兜底分支（res 不是表）
+//③ 1 秒轮询定时器里"工作线程已退出但没发 wcDone"那条
+```
+
+第 ③ 条最容易被忘：它本来就是防"线程崩了按钮卡死"的兜底，同样不能让进度条留在半途。
 
 ---
 

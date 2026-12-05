@@ -356,6 +356,8 @@ btn={cls="plus";text="用记事本打开";
 | 选中态不变色 | 只在 `skin.color` 写了颜色，没写 `checked.color` | 补 `checked={...}` |
 | 悬停时圆角变方 | `border.hover` 只写了 `color`，漏了 `radius` | 每个状态都把 `radius` 写全 |
 | 禁用态是「花」的 | `disabled` 没配色，用了系统默认 | 三套色都要给 `disabled` |
+| **运行期按钮该亮起来却一直是灰的、点了没反应** | `ctrl.disabled = on ? 0 : 1` —— 三元真分支是 `0` 会退化，恒为 1（`language-pitfalls.md` §18） | 先折成 0/1：`var d = 0; if(on) d = 1;`，再 `a.disabled = d; b.disabled = 1 - d;` |
+| 改完 `disabled` 视觉没跟上（还停在上一次的样子） | plus 是自绘控件，属性变更不保证重绘 | 改完补一次 `ctrl.redraw()`（本项目实测有效，代价可忽略） |
 
 ---
 
