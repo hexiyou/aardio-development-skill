@@ -636,3 +636,84 @@ q.dispatchEvent(new Event('input', { bubbles: true }));
 
 断言：初始全部可见 → 过滤后命中行数正确 → 多关键字是 AND（不是 OR）→ 计数文案 →
 无命中时全部隐藏 → 清空后恢复 → 子目录页的上级目录行被隐藏。
+
+## 15. simpleHttpServer 的两个内存/阻塞陷阱（都要改库才能躲）
+
+官方 `wsock/tcp/simpleHttpServer.aardio` 在「把请求交给你的回调」之前就做了两件事，业务层拦不住：
+
+### 15.1 POST 会被无条件整读进内存（峰值 ≈ 2 × Content-Length）
+
+`:707-712` 在调用 app 之前：
+
+```aardio
+if (environ.REQUEST_METHOD == "POST") {
+    if ( environ.CONTENT_TYPE && ..string.find(environ.CONTENT_TYPE,"@@application/x-www-form-urlencoded") ) {
+        var postData = request.postData();      // ← 这里
+        if(postData) request.post = ..inet.url.splitParameters(postData,'\&');
+    }
+}
+```
+
+`postData()` → `socketClient.read(contentLength)` → `client.readAlloc(len)` 里 `realloc(len)` 按**声明长度**
+建缓冲，读完再 `raw.tostring(p,1,size)` **复制一份**。所以峰值是 body 的 2 倍：实测 300 MB 的
+form POST 让 32 位进程 Peak 从 53 MB 冲到 **640 MB**，断开后才回落到 41 MB。
+
+更阴的是"声明很大但慢慢发"：只发 100 B、声明 300 MB 时，内存几乎不涨（`realloc` 只占地址空间不提交），
+但**连接会把一个工作线程钉死**，直到客户端发完或断开才进回调 —— 这也是一条慢速 DoS。
+
+**修法（本项目做法）**：给自动读取加长度上限，小表单行为完全不变：
+
+```aardio
+if( request.contentLength && request.contentLength <= 1048576 ){
+    var postData = request.postData();
+    if(postData) request.post = ..inet.url.splitParameters(postData,'\&');
+}
+```
+
+大 body 想读的业务自己调 `request.postData()`（按需，谁读谁负责）。
+
+### 15.2 同名用户库副本会被标准库遮住 → 只能改名
+
+想改上面那行，就得有一份自己的 `simpleHttpServer.aardio`。**但放在 `lib/wsock/tcp/simpleHttpServer.aardio`
+是不生效的**：官方文档 `library-guide/import.md` 明确 import 顺序是
+**内置库 → 公共库（标准库）→ 用户库**，同名用户库永远被遮。
+
+实测证据：把副本放进去、加 `setTimeouts(30000,30000)` 并重新发布，慢连接仍然 45 秒不断、300 MB POST
+仍然 +600 MB —— 改动一行都没执行。换成 `lib/fileserver/httpsrv.aardio`（`namespace fileserver; class httpsrv`，
+`mainThread` 段改 `namespace httpsrv`），由业务代码显式 `import fileserver.httpsrv` 之后才生效。
+
+改名的注意点：
+- 文件里所有 `wsock.tcp.simpleHttpServer` 自引用都要跟着改（含 `mainThread.start` 里的
+  `import wsock.tcp.simpleHttpServer` 与 `wsock.tcp.simpleHttpServer(...)`，否则 mainThread 启动的还是官方无补丁版）；
+- 末尾 `namespace server{...}` 那段若存在，改成 `namespace <父命名空间>.server`，别去覆盖标准库的同名表；
+- 文件头写清「官方版本路径 + 行数 + 只改了哪几处 + 带 ★ 标记」，升级时覆盖回来再重新落改动
+  （`grep "★副本改动"` 就是完整 diff）。
+
+### 15.3 设了发送超时，就必须检查 `writeBuffer` 的第二个返回值
+
+`client.writeBuffer(str,len)` 在 socket 非阻塞或 `SO_SNDTIMEO` 超时（10035 = WSAEWOULDBLOCK）时，
+会把这块数据 **`raw.buffer(str)` 复制一份** 塞进 `owner.sendbuffer10035` 队列，然后返回 `true,10035`。
+这个队列只由 `asyncClient`/`asyncServer` 的 onWrite 消费，**同步的 simpleHttpServer 没人消费**。
+
+所以静态文件循环里只判第一个返回值是致命的：一旦超时，后面每一块都复制进队列，几 GB 文件就被整份
+搬进内存（比不加超时还坏）。正确写法：
+
+```aardio
+var ok, pending = response.writeBuffer(buffer, got);
+if(!ok) break;
+if(pending == 10035) break;    // 排队中 = 客户端太慢，主动放弃这条响应
+```
+
+### 15.4 顺带：阻塞 socket + 每连接一线程 ⇒ `threadNum` 就是并发上限
+
+`this.threadNum = 2`（默认）而 `simpleHttpServer` 不设任何收发超时，后果是**几个慢连接就能把服务堵死**：
+实测 4 线程 + 4 条 1 KB/s 的下载，第 5 个正常请求 8 秒拿不到响应。合理配置是
+`threadNum` 16~32 + 在 accept 后立刻 `socketClient.setTimeouts(30000, 30000)`（recv 超时顺带防 slowloris）。
+
+### 15.5 目录页/大响应：别整页拼串，设条目上限
+
+`string.join` 出来的整页字符串在 `response.write` 时会再被复制一份；几十万条目的目录光拼串就几百 MB。
+正确形态是「页头 → 每 N 行一次 write → 页尾」，不设 `Content-Length`（框架固定 `Connection: close`，
+客户端读到 EOF 即结束），并且**枚举时就设上限**（`fsys.enum` 回调里 `return false` 提前停），
+尺寸/时间取 `findData`（`nFileSizeLow/High` + `ftLastWriteTime`），别对每个文件再 `CreateFile` 一次：
+3 万条目目录实测 13.8 秒 → 0.22 秒，就是这一处 `sizeOf/mtimeOf` 的差别。

@@ -228,6 +228,10 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 启动后任务栏、Alt+Tab 都找不到窗口；切到别的程序就**彻底隐身**（只能任务管理器杀） | `winform.show()` = `ShowWindow(SW_SHOW)`，**只显示不激活**；`border="none"` 的 `WS_POPUP`（无 `WS_CAPTION`）窗口要靠"被激活过一次"才被 shell 登记 | `show()` 后补 `..win.setForeground(hwnd,true)`；托盘启动路径不要加，见 `gui-and-project.md` §10 |
 | 点标题栏最小化按钮**毫无反应**（既不最小化也不隐藏） | `onMinimize` 里写了 `return false`；wndproc 只把 `null` 当"未处理"，`false` 算"已处理" | 不勾托盘时**什么都不返回**，见 `gui-and-project.md` 第 9 节 / `language-pitfalls.md` 第 37 节 |
 | 日志框不自动滚到底 / 用户翻历史时被拽回底部 | `appendText` 只移插入点不滚视图；`setSel(-1)+EM_SCROLLCARET` 只滚到光标，离底部还差十几行 | 追加**前**用 `GetScrollInfo` 判底部，`EM_LINESCROLL(0,0x7FFF)` 滚到底，见 `gui-and-project.md` 第 3.3 节 |
+| 300 MB 的 POST 让 32 位进程内存冲到 640 MB（而 GET 下载大文件只有几十 MB） | 官方 `simpleHttpServer` 在进业务回调**之前**就 `postData()` 按 Content-Length 整读 form body（缓冲 + `raw.tostring` 复制 ≈ 2×），405 是读完才写的 | 用改名副本把自动读取限到 1 MB，大 body 交业务按需读；见 `http-threads.md` §15.1 |
+| 自己改了 `lib/wsock/tcp/simpleHttpServer.aardio`，超时/补丁完全没生效 | import 顺序是 **内置库 > 公共库（标准库）> 用户库**，同名的用户库副本永远被遮住 | 换名字（如 `fileserver.httpsrv`）再显式 import；见 §15.2 |
+| 给连接加了发送超时后，大文件下载反而把整个文件吃进内存 | `writeBuffer` 超时返回 `true,10035`，数据被复制进 `sendbuffer10035` 队列，而同步服务端没人消费它 | 必须检查第二个返回值，`==10035` 立刻 break；见 §15.3 |
+| 几万条目的目录页要十几秒才开（内存也随条目涨） | 每个文件 `sizeOf`+`mtimeOf` 各一次 CreateFile；整页 `join` 再复制一份 | `findData` 取尺寸/时间 + 流式输出 + `fsys.enum` 收满就停；见 §15.5 |
 | 自检报"全绿"但后面几十条其实没跑 | 脚本中途抛异常，结果文件只有半截、没有汇总行；检查器只数 FAIL 行 | 检查器必须校验汇总行 + 明细行数 + 总数下限，见 `verification.md` 陷阱 10/11 |
 | IDE 跑脚本弹出「运行时错误」模态框卡住 | 未捕获异常；`thread.delay` 也不泵消息 | 测试脚本顶层 try/catch 兜底；等待用 `win.delay`，见 `verification.md` 陷阱 9/10 |
 | 复选框/单选显示成实心方块或实心圆，像占位符 | 用了 `\uF0C8`(fa-square) / `\uF111`(fa-circle) 当未选中态 | 换空心字形 `\uF096` / `\uF10C`，选中态 `\uF046` / `\uF192`，见 §5.2 |
@@ -280,7 +284,7 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | --- | --- |
 | `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法（§33 `fsys.dlg.save` 参数位、§34 窗口过程异常只弹一次、§35 `string.repeat`、§36 `::` 命名空间） |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
-| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、**服务端渲染页面的前端过滤（§14，内联 JS 不写反斜杠、data-* 承载匹配字段、CDP 真派发 input）**、流式推流、线程模型、thread.table 总线 |
+| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**给子路由挂反代的边界**（§13）、**服务端渲染页面的前端过滤**（§14）、**内存/阻塞四陷阱：POST 回调前整读 body、同名用户库被标准库遮住、`writeBuffer` 的 10035 队列、目录页整页拼串**（§15，含实测数字）、流式推流、线程模型、thread.table 总线 |
 | `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、**日志框右键菜单与选区 API**（§3.2，wndproc[0x007B] + popmenu）、**日志自动滚屏与「是否在底部」判定**（§3.3，GetScrollInfo 像素单位 + EM_LINESCROLL）、**托盘常驻时 onClose/onMinimize 的返回值差异**（§9）、**show() 不激活导致无边框窗口不进任务栏/Alt+Tab**（§10）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断（kill 退出码是 0、收尾要把进度条与计数一起复位，§9.1/§9.2）、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
 | `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**`fonts.fontAwesome` 的 `WM_FONTCHANGE` 全局广播会把别人窗口挤回屏幕内（§5.4）**、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、验证五件套 |
