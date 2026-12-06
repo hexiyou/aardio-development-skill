@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、**停止后按钮仍灰/进度条不回零**、日志框越跑越卡、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、**停止后按钮仍灰/进度条不回零**、日志框越跑越卡、**日志框右键菜单不弹（onContextMenu 无效）**、**保存对话框报 perform arithmetic on 'flag'**、**第一次点报错再点就静默**、**点标题栏最小化毫无反应**、**日志不自动滚屏**、**启动后任务栏/Alt+Tab 找不到窗口**、**自检半截文件也报全绿**、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -60,7 +60,7 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 - 实在想要「开箱即用」的封装，另写一个 `*Server.aardio` 当**可选范例**，
   且**不要**把它列进 `_.aardio` 的 import 链（否则 `import 库` 会连带拉进 HTTP 依赖）。
 
-## 第 2 步：遵守 10 条硬规则
+## 第 2 步：遵守 19 条硬规则
 
 完整解释与反例见 `references/language-pitfalls.md`，这里只列会直接导致失败的：
 
@@ -108,7 +108,9 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 1. **无界面自检**：`test/selftest_xxx.aardio` 里 `import` 目标库、断言、把结果写进日志文件；
    由 `aardio_ide.py run <aproj> test/selftest_xxx.aardio` 触发，读日志文件判断。
 2. **接口级验证**：服务起来后用 curl / Python 独立校验协议字节，不依赖自家网页。
-3. **端到端**：无头浏览器截图确认真的画出了东西；GUI 用真实点击（找到按钮 hwnd 发 BM_CLICK）。
+3. **端到端**：无头浏览器截图确认真的画出了东西；GUI 用真实点击——**原生按钮发 `BM_CLICK`，
+   `plus`/`bkplus` 发 `PostMessage(WM_LBUTTONDOWN/UP)`**（`SendMessage` 不可靠，见 `gui-styling.md` §4.5）。
+   定位主窗口用 **PID + 窗口类 `AARDIO_FORM`**，别用标题（文案一改就全失效）。
 4. **发布验证**（要出 exe 的必做）：`aardio_ide.py cmd <aproj> publish` 生成 exe，
    把它**单独**复制到一个空目录运行——只有这时还正常，才说明资源真嵌进去了。
 
@@ -118,6 +120,9 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 
 - 界面用 IDE 设计器生成的 `/*DSG{{*/ ... /*}}*/` 块，手改后仍能被设计器识别；
 - 日志控件用 `listbox` + `add()` + `ensureVisible()`，时间戳用 `..time().format("%H:%M:%S")`；
+- **日志框想加右键菜单，必须挂 `wndproc[0x007B]`**：`edit`/`richedit` 不混入 tracker，
+  `onContextMenu` 静默无效；RichEdit 也没有系统自带菜单，自己 `win.ui.popmenu`（原生外观）。
+  选区读取、`getSel()` 的两种返回值、`EM_GETTEXTLENGTH` 的换行计数，见 `gui-and-project.md` §3.2；
 - HTTP 用 `wsock.tcp.simpleHttpServer.mainThread(app)`：`start(ip,port)` / `stop()` 可反复调用，
   适合绑在按钮上；`run()` 会阻塞，只能放线程；
 - 老工程若用 `wsock.tcp.asyncHttpServer`（单线程异步）：handler 跑在 **UI 线程的 fiber** 里，
@@ -213,7 +218,18 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 自绘标题栏的标题看不见 / 和按钮同色 | `titlebar.argbColor` 写在 `shell.skin()` 之前，被 skin 用关闭按钮的颜色覆盖 | 把 `argbColor` 挪到所有 `skin()` 之后 |
 | 窗口底色和设计稿不一致（深蓝写成深棕） | `win.form(bgcolor=)` 是 **COLORREF（BGR）**，`0x1E2A38` 实际是 RGB(56,42,30) | R/B 互换（`0x382A1E`）；改完用 `getpixel` 采点，见 `gui-styling.md` §2.1 |
 | 标题栏被自己的控件盖住 / 顶部一截画不出来 | 有句柄的控件放进了顶部 48px，或控件 `top<48` | 业务控件 `top>=48`；实在要压住标题栏用 `win.ui.simpleWindow3`（orphanWindow） |
-| 自动化点击 plus 按钮/复选框"没反应" | plus 不是 native button，**不响应 `BM_CLICK`** | 发 `WM_LBUTTONDOWN` + `WM_LBUTTONUP`，或 `SetCursorPos`+`mouse_event`，见 §4.5 |
+| 自动化点击 plus 按钮/复选框"没反应" | plus 不是 native button，**不响应 `BM_CLICK`**；**`SendMessage` 也不可靠**（回调里打开模态对话框时实测两次都不触发） | 用 `PostMessage(WM_LBUTTONDOWN/UP)`，lParam = 控件客户区坐标（鼠标可停别处）；要验真实操作路径才用 `SetCursorPos`+`mouse_event`，见 `gui-styling.md` §4.5 |
+| 右键日志框毫无反应，`onContextMenu` 写了也不调用 | `edit` / `richedit` 不混入 `win.ui.tracker`，`onContextMenu` 是静默无效的 | 挂 `logBox.wndproc = { [0x007B/*_WM_CONTEXTMENU*/] = fn }` + `win.ui.popmenu`（底层 TrackPopupMenu，外观即原生）；RichEdit 本身没有系统菜单，见 `gui-and-project.md` §3.2 |
+| `perform arithmetic on local 'flag' (string)`，保存对话框弹不出来 | `fsys.dlg.save(filter,title,dir,owner,flag,defFile)` 第 **5** 位是 flag（数字），文件名是第 6 位 | 改用 `fsys.dlg.saveOp(filter,title,dir,owner,defFile)`；弹框前先建好 `initialDir`，否则弹"文件名无效"，见 `language-pitfalls.md` §33 |
+| `call 'SetFocus' (type: null)` | `::` 是内核/全局命名空间，`SetFocus` 没在那层声明 | 用 `win.setFocus(hwnd)`；`::` 只覆盖被显式声明的那批 API，见 `language-pitfalls.md` §36 |
+| 第一次点按钮弹 `RAW CALLBACK ERROR`，之后再点就"没反应" | aardio 对**同一位置的窗口过程异常只弹一次**框，之后静默；报错语句之前的副作用已生效，所以看着"时好时坏" | 回调一律 `try/catch` + 写自家日志；不要用"再点一次试试"判定修好，见 §34 |
+| `Attempt to call: null`（在定时器/事件回调里表现为"整段功能没反应"） | 调了不存在的函数，典型是 `string.rep`（aardio 是 `string.repeat(次数, 串)`，参数顺序反的） | 改 `string.repeat(n,s)`；回调开头落心跳文件定位，见 `language-pitfalls.md` §35 |
+| 回归脚本突然报"没有主窗口"（昨天还是好的） | 主窗口标题被文案微调改掉，`find_window("旧标题")` 全部失效 | 改用 **PID + 窗口类 `AARDIO_FORM`** 定位；但类名会撞上机器上**别的 aardio 程序**，必须再叠 PID 或进程映像名，见 `verification.md` 陷阱 7 |
+| 启动后任务栏、Alt+Tab 都找不到窗口；切到别的程序就**彻底隐身**（只能任务管理器杀） | `winform.show()` = `ShowWindow(SW_SHOW)`，**只显示不激活**；`border="none"` 的 `WS_POPUP`（无 `WS_CAPTION`）窗口要靠"被激活过一次"才被 shell 登记 | `show()` 后补 `..win.setForeground(hwnd,true)`；托盘启动路径不要加，见 `gui-and-project.md` §10 |
+| 点标题栏最小化按钮**毫无反应**（既不最小化也不隐藏） | `onMinimize` 里写了 `return false`；wndproc 只把 `null` 当"未处理"，`false` 算"已处理" | 不勾托盘时**什么都不返回**，见 `gui-and-project.md` 第 9 节 / `language-pitfalls.md` 第 37 节 |
+| 日志框不自动滚到底 / 用户翻历史时被拽回底部 | `appendText` 只移插入点不滚视图；`setSel(-1)+EM_SCROLLCARET` 只滚到光标，离底部还差十几行 | 追加**前**用 `GetScrollInfo` 判底部，`EM_LINESCROLL(0,0x7FFF)` 滚到底，见 `gui-and-project.md` 第 3.3 节 |
+| 自检报"全绿"但后面几十条其实没跑 | 脚本中途抛异常，结果文件只有半截、没有汇总行；检查器只数 FAIL 行 | 检查器必须校验汇总行 + 明细行数 + 总数下限，见 `verification.md` 陷阱 10/11 |
+| IDE 跑脚本弹出「运行时错误」模态框卡住 | 未捕获异常；`thread.delay` 也不泵消息 | 测试脚本顶层 try/catch 兜底；等待用 `win.delay`，见 `verification.md` 陷阱 9/10 |
 | 复选框/单选显示成实心方块或实心圆，像占位符 | 用了 `\uF0C8`(fa-square) / `\uF111`(fa-circle) 当未选中态 | 换空心字形 `\uF096` / `\uF10C`，选中态 `\uF046` / `\uF192`，见 §5.2 |
 | plus 悬停时圆角突然变方 | `border.hover` 只写了 `color`，漏了 `radius` | 每个状态的 `border` 都把 `radius` 写全 |
 | 字体图标的图标位置是空白/方框，但不报错 | 漏了字体注册（`name='FontAwesome'` 回退成系统字体）；或该码位不在字体里；**或自己注册时漏了塞 `fonts._privateGdipFamilies`（plus 走 GDI+，查不到就画空白）** | 用 §5.4 的三件套注册；用 fontTools 读 TTF cmap 确认码位存在，见 §5.3 |
@@ -256,19 +272,19 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 编译报 `预期:')'`、`靠近:'\'`，行号指向**毫不相干**的后面某行 | 引号串里写了 `'\'`：反斜杠把后面的引号转义掉，字符串一路吃到下一行才闭合，报错行只是"崩在这里" | 反斜杠一律 `string.char(92)`；双/单引号串都不处理反斜杠转义（`"\r\n"` 是 4 字符） |
 | 数组字面量报 `预期:'}'` | 相邻字符串之间漏了分号：`{ "a" "b" }` | 写 `{ "a"; "b" }` |
 | 解析命令行参数时"未知项"数量对不上、`argv[0]` 取到 null | **手写表字面量是 1 基，`string.cmdline` 的结果是 0 基**，同一个数组两种基址 | 先判基址：`var base = 1; if(type(argv[0])=="string") base = 0;` |
-| 点了关闭按钮程序直接退出 / 最小化没进托盘 | `onClose` 与 `onMinimize` 的返回值语义**相反**：`onClose` 返回 `false` 才取消关闭，`onMinimize` 返回 `true` 才取消默认最小化 | 托盘常驻要两个都写；托盘回调消息固定 `0xACCF`（按 lParam 分发 `0x202`/`0x205`），弹菜单前必须 `win.setForeground(hwnd,true)` |
+| 点了关闭按钮程序直接退出 / 最小化没进托盘 | `onClose` 与 `onMinimize` 的返回值语义**相反**：`onClose` 返回 `false` 才取消关闭，`onMinimize` 返回 `true` 才取消默认最小化 | 托盘常驻要两个都写，且**两个开关各自独立判定**（别写成"勾了最小化才允许关闭隐藏"，见 `gui-and-project.md` §9）；托盘回调消息固定 `0xACCF`（按 lParam 分发 `0x202`/`0x205`），弹菜单前必须 `win.setForeground(hwnd,true)` |
 
 ## 资源索引
 
 | 文件 | 内容 |
 | --- | --- |
-| `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法 |
+| `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法（§33 `fsys.dlg.save` 参数位、§34 窗口过程异常只弹一次、§35 `string.repeat`、§36 `::` 命名空间） |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
-| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、流式推流、线程模型、thread.table 总线 |
-| `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、.aproj 与嵌入资源、库索引与 intellisense |
+| `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**在 simpleHttpServer 上给子路由挂反代的可行边界与写法**（§13）、**服务端渲染页面的前端过滤（§14，内联 JS 不写反斜杠、data-* 承载匹配字段、CDP 真派发 input）**、流式推流、线程模型、thread.table 总线 |
+| `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、**日志框右键菜单与选区 API**（§3.2，wndproc[0x007B] + popmenu）、**日志自动滚屏与「是否在底部」判定**（§3.3，GetScrollInfo 像素单位 + EM_LINESCROLL）、**托盘常驻时 onClose/onMinimize 的返回值差异**（§9）、**show() 不激活导致无边框窗口不进任务栏/Alt+Tab**（§10）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断（kill 退出码是 0、收尾要把进度条与计数一起复位，§9.1/§9.2）、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
 | `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**`fonts.fontAwesome` 的 `WM_FONTCHANGE` 全局广播会把别人窗口挤回屏幕内（§5.4）**、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、验证五件套 |
-| `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击 |
+| `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击（plus 用 PostMessage 的实测对照）、**模态对话框必须脚本自己收（填名/点保存/超时 WM_CLOSE）**、**按 PID+`AARDIO_FORM` 类名定位而不是标题**、布局体检 |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
 | `references/binary-protocol.md` | 跨语言线格式：抄现成格式、12 字节紧凑头对齐写法、字节级自检、reserved 复用、四层验证（含第三方页面 CDP 验证法） |

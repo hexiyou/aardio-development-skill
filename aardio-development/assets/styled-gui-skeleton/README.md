@@ -66,5 +66,5 @@ tools/verify_layout.py   截图 / 字体枚举 / 坐标打印 / 多轮最大化�
 1. **`win.form` 的 `bgcolor` 是 COLORREF（BGR）**，写 `0x1E2A38` 画出来是 RGB(56,42,30)
    暖深灰；想要深蓝灰 #1E2A38 得写 `0x382A1E`。`bkplus.bgcolor` 反而会智能识别
    （6 位按 COLORREF 反转、8 位按 ARGB 原样用），两处不能照抄同一个数值。
-2. **`plus` 不响应 `BM_CLICK`**：自动化点击要发 `WM_LBUTTONDOWN` + `WM_LBUTTONUP`，
-   否则会误判成"交互坏了"。
+2. **`plus` 不响应 `BM_CLICK`**：自动化点击要用 `PostMessage(WM_LBUTTONDOWN)` + `PostMessage(WM_LBUTTONUP)`，
+   lParam 是控件客户区坐标；**别用 `SendMessage`**（回调里打开模态框时实测不触发），否则会误判成"交互坏了"。

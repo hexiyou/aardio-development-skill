@@ -316,6 +316,10 @@ var skinRadio = function(ctrl){
 
 - **点击选中是自动的**：`lib/win/ui/tracker.aardio` 的 `_WM_LBUTTONUP` 里会
   `state.checked = !state.checked`，不用自己写 `oncommand` 去翻转；
+- **翻转发生在回调之前**（`tracker.aardio:85` 先翻、`:91` 才 `oncommand`）→
+  **`oncommand` 里绝对不要再翻一次**，翻两下等于没翻，`config` 还会白写一遍。
+  本项目踩过：加了手动翻转后点复选框，**点击前后控件区域像素差 0.00**（看起来"点不动"），
+  在 oncommand 里 `string.save` 一下才发现读到的 `checked` 已经是新值；
 - **单选互斥也是自动的**：同一 `radioGroup` 的控件由 tracker 分组，点一个自动取消其它；
 - 但**业务逻辑**要自己挂 `oncommand`，且用 `ctrl.checked` 读值（`checked` 是 0/1）。
 
@@ -351,13 +355,29 @@ btn={cls="plus";text="用记事本打开";
 
 | 现象 | 原因 | 解法 |
 | --- | --- | --- |
-| 自动化点击「没反应」 | **plus 不响应 `BM_CLICK`**（不是 native button） | 模拟 `WM_LBUTTONDOWN` + `WM_LBUTTONUP`，或 `SetCursorPos` + `mouse_event` |
+| 自动化点击「没反应」 | plus 不是 native button，**不响应 `BM_CLICK`**；而且**`SendMessage` 派发鼠标消息不保证触发**（见下方实测） | 首选 `PostMessage(WM_LBUTTONDOWN 0x0201)` + `WM_LBUTTONUP 0x0202`，lParam = `y*65536 + x`（控件客户区坐标，鼠标可以停在别处）；备选真实鼠标 |
+| `PostMessage` 也没触发 | lParam 不是控件客户区坐标（`PtInRect` 不通过），或漏了 `notify=1` | 用 `GetWindowRect` + `ScreenToClient` 算中心点；补 `notify=1` |
+| 点击后「第二次就没反应」、第一次弹过 `RAW CALLBACK ERROR` | 窗口过程异常 aardio 只弹一次框，之后静默失效 | 回调里 `try/catch` 并落日志，见 `gui-and-project.md` §3.2 |
 | 点击无回调 | 漏了 `notify=1` | 补上 |
 | 选中态不变色 | 只在 `skin.color` 写了颜色，没写 `checked.color` | 补 `checked={...}` |
 | 悬停时圆角变方 | `border.hover` 只写了 `color`，漏了 `radius` | 每个状态都把 `radius` 写全 |
 | 禁用态是「花」的 | `disabled` 没配色，用了系统默认 | 三套色都要给 `disabled` |
 | **运行期按钮该亮起来却一直是灰的、点了没反应** | `ctrl.disabled = on ? 0 : 1` —— 三元真分支是 `0` 会退化，恒为 1（`language-pitfalls.md` §18） | 先折成 0/1：`var d = 0; if(on) d = 1;`，再 `a.disabled = d; b.disabled = 1 - d;` |
 | 改完 `disabled` 视觉没跟上（还停在上一次的样子） | plus 是自绘控件，属性变更不保证重绘 | 改完补一次 `ctrl.redraw()`（本项目实测有效，代价可忽略） |
+
+**`SendMessage` 为什么不可靠（实测数据，同一按钮、同一坐标、同一时序）：**
+
+| 观测点（按钮的 `oncommand` 做什么） | `SendMessage` DOWN+UP | `PostMessage` DOWN+UP |
+| --- | --- | --- |
+| 打开模态对话框（"导出日志" → 另存为） | **两次都没触发**，也没报错 | 两次都触发（鼠标停在屏幕角落） |
+| 只改剪贴板 / 界面（"复制全部"） | 两次都触发 | 两次都触发 |
+| 真实 `mouse_event`（对照组） | — | 都触发 |
+
+差别在 `oncommand` 的内容：`SendMessage` 是**同步 RPC**，回调里一旦进模态消息循环，
+发送侧的行为就不再可控（返回值、后续 UP 消息的派发都可能被推迟/吞掉）。
+所以要"点 plus"就统一用 **`PostMessage`**：它不抢焦点、不移动鼠标、不需要窗口前台，
+判据只依赖消息序列 + tracker 里的 `PtInRect`（`tracker.aardio:71-95`）。
+真实鼠标只在"必须验一遍用户真实操作路径"时用，注意它会抢焦点、可能把窗口拖到前台。
 
 ---
 

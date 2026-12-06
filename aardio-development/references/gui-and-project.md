@@ -272,9 +272,8 @@ var logLine = function(msg){
 三个必须记住的细节：
 
 ```aardio
-//① appendText 只移动插入点，不滚动视图 → 只读框会停住不动
-winform.logBox.setSel(-1);
-winform.logBox.scroll(7/*_SB_BOTTOM*/);
+//① appendText 只移动插入点，不滚动视图 → 只读框会停住不动（用户会抱怨"新日志看不见"）
+//   怎么滚到底、怎么判"用户在底部"，见 §3.3（有实测数据，别用 setSel+scroll 那套老写法）
 
 //② 追加前若有选区会留下高亮 → 追加完清掉选区
 winform.logBox.setSel(-1);
@@ -289,6 +288,142 @@ logChars = 0;
 `richedit` 的 `getLength()` 把换行算 **1** 个字符（`edit` 算 2）。
 
 完整落地写法（含颜色映射、批量合并、上限兜底）见 `cli-wrapper-gui.md` §8。
+
+### 3.2 日志框的右键菜单与选区读取
+
+**`edit` / `richedit` 不混入 `win.ui.tracker`**（官方注释："需要更多鼠标事件请改用 win.ui.tracker"），
+所以 `logBox.onContextMenu = function(x,y){ ... }` 是**静默无效**的：不报错、不调用、右键毫无反应。
+必须自己挂窗口过程：
+
+```aardio
+winform.logBox.wndproc = { [0x007B/*_WM_CONTEXTMENU*/] = function(hwnd,message,wParam,lParam){ ... } };
+```
+
+三条配套结论：
+
+| 结论 | 依据 |
+| --- | --- |
+| Win32 RichEdit **没有内置右键菜单** | `RICHEDIT50W`（msftedit.dll）的 `DefWindowProc` 对 `WM_CONTEXTMENU` 无动作；把消息转发给父窗口也没人处理；实测直接发控件 / 真右键 / 发主窗口三条路径都不弹 `#32768`。Win11 记事本那套「显示 Unicode 控制字符 / 从右到左」菜单来自 **D2D RichEdit + TSF 宿主**，子类化的 RICHEDIT50W 拿不到 |
+| 要菜单只能自己 `win.ui.popmenu` | 它底层就是 `TrackPopupMenu`，外观是系统原生，**不算自绘**。弹之前必须 `win.setForeground(winform.hwnd,true)`，否则点菜单外面菜单不消失（和托盘菜单同一个坑） |
+| 坐标是**屏幕**坐标 | `lParam` 高/低字已是屏幕坐标；用菜单键触发时是 `(-1,-1)` → 退回 `win.getMessagePos()` 取当前光标。`menu.popup(x,y,true)` 第三参 true = 已换算好 |
+
+完整实现（项目实测通过，键鼠两条路径都验过）：
+
+```aardio
+var logBoxMenuProc = function(hwnd, message, wParam, lParam){
+	var x,y = ..win.getMessagePos(lParam);
+	if(x == -1 && y == -1) x,y = ..win.getMessagePos();   //键盘菜单键
+
+	..win.setForeground(winform.hwnd, true);
+
+	var box = winform.logBox;
+	//getSel 返回两个值 = 选区；只返回一个值 = 无选区（那个值是插入点位置）
+	var min,max = box.getSel();
+	var hasSel = false;
+	if(type(max) == "number"){
+		if(max > min) hasSel = true;
+	}
+
+	var menu = ..win.ui.popmenu(winform);
+	//文案跟着选区状态变：没选中时写"复制全部"，避免用户以为复制不可用
+	menu.add(hasSel ? "复制选中" : "复制全部日志", function(id){
+		if(hasSel){ box.copy(); }                    //只复制选区
+		else{ winform.btnCopy.oncommand(0,0); }       //复用"复制全部"按钮的逻辑
+	});
+	menu.add("全选", function(id){
+		box.selectAll();
+		..win.setFocus(box.hwnd);                    //★ 不是 ::SetFocus，见下
+	});
+	menu.add();                                      //无参 add() = 分隔线
+	menu.add("导出日志到文件…", function(id){ winform.btnExport.oncommand(0,0); });
+	menu.popup(x, y, true);
+	menu.close();
+	return 0;                                        //返回非 null 阻止默认处理
+};
+winform.logBox.wndproc = { [0x007B/*_WM_CONTEXTMENU*/] = logBoxMenuProc };
+```
+
+**选区 API 的单位与返回值**（写错就是"复制了一整篇"或断言恒假）：
+
+| 调用 | 语义 |
+| --- | --- |
+| `getSel()` 返回 **2** 个值 | 选区 `(起, 止)`，1 基；`止 > 起` 才是真选区 |
+| `getSel()` 返回 **1** 个值 | 无选区，那个值是插入点位置；`0` = 插在最前面 |
+| `copy()` | 只复制选区；无选区时什么都不做（所以要自己兜"复制全部"分支） |
+| `selectAll()` | 全选；随后 `win.setFocus(hwnd)` 才有可见焦点 |
+| `getLength()` | 默认**换行算 1**；`getLength(true)` 算 2 |
+| `EM_GETTEXTLENGTH`(0x000E) | 换行算 **2**。跨进程自动化只能用它，因此**不能**要求它与 `EM_GETSEL` 的差值严格相等（会差出"行数"那么多），用 `hi-lo >= total*0.9` 这类容忍式断言 |
+
+**`::SetFocus` 是 null**：`::` 是内核/全局命名空间。`::SendMessage`、`::PtInRect` 能用是因为
+aardio 在 `::` 下另有一层 API 声明，而 `SetFocus` 没被声明 → 取到 null，一点就报
+`call 'SetFocus' (type: null)`。界面层面一律用 `win.setFocus(hwnd)`。
+
+**窗口过程里的异常要自己兜住**：aardio 把 wndproc 抛的异常弹成 `RAW CALLBACK ERROR` 模态框，
+而且**同一个位置只弹一次**，之后静默失效 —— 用户看到的是"第一次报错，再点没反应"。
+固定写法：
+
+```aardio
+[0x007B/*_WM_CONTEXTMENU*/] = function(hwnd, message, wParam, lParam){
+	try{ return logBoxMenuProc(hwnd, message, wParam, lParam); }
+	catch(e){
+		try{ uiLog("err", "右键菜单出错：" ++ tostring(e)); }catch(e2){ }
+		return 0;
+	}
+};
+```
+
+### 3.3 自动滚屏：只在「用户本来就在底部」时跟随
+
+需求形状：新日志来了要自动滚到底，但用户往上翻看历史时**不能**被拽回底部。
+两个动作都必须自己写，`appendText` 一个都不给。
+
+**判「是否在底部」用 `GetScrollInfo(SB_VERT)`**（`lib` 里没有封装，要自己声明）。
+`test/probe_scroll6.aardio` 在 `RICHEDIT50W` 上量出来的事实：
+
+| 事实 | 实测值 |
+| --- | --- |
+| `nMax` / `nPage` / `nPos` 的单位 | **像素**（内容总高 / 可视高 / 已滚偏移）；60 行时 1525 / 287 / 0 |
+| 在底部时 | `nPos + nPage == nMax`，实测会差 1px（1239 vs 1238）→ 判据留 2px 容差 |
+| 内容不足一屏时 | `nMax` 很小、`nPos = 0`，判据自然成立（当作在底部） |
+| 声明签名 | **hwnd 参数必须写 `INT`**；写 `pointer` 会抛 `Bad argument @1 Expected:pointer Got:number` |
+
+```aardio
+var apiGetScrollInfo = ..raw.loadDll("user32.dll")
+	.api("GetScrollInfo", "INT(INT hwnd, INT nBar, struct &lpsi)");
+
+var logAtBottom = function(){
+	var ok, si = apiGetScrollInfo(winform.logBox.hwnd, 1/*_SB_VERT*/, {
+		INT cbSize = 28;
+		UINT fMask = 0x17/*_SIF_RANGE|_SIF_PAGE|_SIF_POS|_SIF_TRACKPOS*/;
+		INT nMin = 0; INT nMax = 0; UINT nPage = 0; INT nPos = 0; INT nTrackPos = 0;
+	});
+	if(!ok || !si) return true;                       //读不到就保守跟随
+	return (si.nPos + si.nPage) >= (si.nMax - 2);
+};
+```
+
+**判定时机在追加之前**。`appendText` 只让 `nMax` 变大、`nPos` 不动，追加完再判永远是"不在底部"：
+
+```aardio
+var appendSegs = function(segs){
+	var follow = logAtBottom();        //← 必须在 push 之前
+	...appendText...
+	if(follow) winform.logBox.sendMessage(0x00B6/*_EM_LINESCROLL*/, 0, 0x7FFF);
+};
+```
+
+**滚到底用 `EM_LINESCROLL(0, 大数)`**。四种手法同一场景实测（61 行、一屏 287px、底部 = 1238）：
+
+| 手法 | 结果 |
+| --- | --- |
+| `EM_LINESCROLL(0, +100)` | `nPos=1239`、`first=60` → **到底**，超量自动夹住 ✅ |
+| `setSel(-1) + EM_SCROLLCARET` | `nPos=1239` 但 `first=50` → 只把光标滚进视野，离底部还差十几行 ❌ |
+| `WM_VSCROLL(SB_BOTTOM)` | `first=49` → 同上，差一截 ❌ |
+| `EM_SETSCROLLPOS(0, 1000000)` | `nPos=1239` → 也能到底，但要多构造一个 `POINT` |
+
+`0x7FFF` 够用（RichEdit 读低 16 位有符号数）。
+写自动化测试时还有一条：**跨进程 `SendMessage(EM_LINESCROLL)` 实测不生效**（`nPos` 一点不动），
+用真实滚轮 `mouse_event(MOUSEEVENTF_WHEEL, ±120)` 最稳。
 
 ## 4. 定时器与线程的边界
 
@@ -421,3 +556,78 @@ aardio 从 IDE 运行时 `_ARGV` 是空表，不要用它判断"是否被双击�
 标准收尾：在 `onClose` 里停掉所有线程与网络，再 `return true`。
 如果线程需要时间退出，先置 `closed` 标志、`sleep` 一小会儿再返回，
 否则用户会看到「窗口关了但 exe 还在任务管理器里」。
+
+**托盘常驻要两个回调分别写，返回值语义相反**：
+
+```aardio
+winform.onClose = function(hwnd, message, wParam, lParam){
+	if(winform.chkTrayClose.checked){ hideToTray(); return false; }   //false = 取消关闭
+	stopAll();
+	return true;                                                     //true = 真的关
+};
+winform.onMinimize = function(lParam){
+	if(winform.chkTray.checked){ hideToTray(); return true; }         //true = 取消默认最小化
+	//★ 没勾托盘时必须【什么都不返回】(null)：让默认最小化继续。
+	//  写 `return false` 会让"点最小化毫无反应"，见下面第 2 条。
+};
+```
+
+**两个返回值语义完全不兼容，别套用**：
+
+1. `onClose`：`false` = 取消关闭（`win/ui/_.aardio:773` 专门把 `false` 当"拦截"返回给系统）。
+2. `onMinimize`：`_.aardio:727` 是 `if(wParam==0xF020 && this.onMinimize) return this.onMinimize(lParam);`，
+   而这个 wndproc 只把 **`null`** 当成"没处理"（`_.aardio:275` `if(result !== null) return result`）。
+   所以返回 `false` 等于告诉系统"这事我处理完了"，**默认最小化被吃掉**，用户点标题栏最小化按钮
+   会毫无反应（本项目 2026-12 实际报障，`tools/scroll_min.py` A1/A2 复现+回归）。
+   `win.ui.simpleWindow` 皮肤那颗最小化按钮走 `hitMin()` →
+   `PostMessage(hwnd, WM_SYSCOMMAND, SC_MINIMIZE)`，同样落到这里。
+
+**每个开关只看自己**：本项目踩过——`onClose` 里写成
+`if(winform.chkTray.checked && winform.chkTrayClose.checked)`，把"最小化到托盘"当成了
+"关闭隐藏"的前置条件，用户只勾后者时点 X 照样退出（100% 复现）。两个配置项语义独立，
+判定也必须独立。
+
+托盘图标不要在主窗口构造时就建，放到 `hideToTray()` 里按需 `ensureTray()`——
+否则用户没勾托盘却常驻着一个图标。
+
+## 10. 窗口显示：`show()` 不激活，无边框窗口会"隐身"出任务栏
+
+`winform.show()` 最终是 `ShowWindow(hwnd, SW_SHOW)`（`win/_.aardio:243`），
+按 Win32 定义 **SW_SHOW = 显示但不激活**。有标题栏的窗口不在乎这点；
+**`border="none"` 的窗体（`WS_POPUP` + 无 `WS_CAPTION`）在乎**：
+
+> 无 caption 的 popup 窗口只在**被激活过一次**之后才被 shell 登记进任务栏与 Alt+Tab。
+> 没人点它就永远不登记——切到别的程序后彻底找不回来（任务栏没有、Alt+Tab 没有、
+> 没开托盘时连托盘图标都没有，只能任务管理器杀进程）。
+
+同一台机器（Win11）上三组对照，差别只有"边框"和"是否激活"：
+
+| 窗体 | 显示方式 | 前台 | 任务栏按钮 |
+| --- | --- | --- | --- |
+| 有标题栏 | `show()`（SW_SHOW） | 是（系统带上来） | 有 |
+| 有标题栏 | `SW_SHOWNOACTIVATE` | 否 | **有** |
+| `border="none"` | `show()`（SW_SHOW） | 否 | **没有**（点一下才出现） |
+
+所以这不是"aardio 挂了"，而是**调用点少了一步**：启动路径要在 `show()` 之后主动激活。
+
+```aardio
+if(cfg.minimize){
+	hideToTray();                                  //托盘启动：保持安静，别抢焦点
+}
+else{
+	winform.show();
+	..win.setForeground(winform.hwnd, true);       //★ 缺这句 → 首次启动不在任务栏
+}
+```
+
+要点：
+
+- 用 `win.setForeground`（内部是 aardio 的 `SetForegroundWindowB`，处理前台锁），
+  不要裸调 `::SetForegroundWindow`；第二参传 `true` 可以跳过"图标化先 restore"的分支。
+- **只在"用户启动"这条路径上抢前台**。托盘启动（`--minimize`）、后台服务启动都不该抢，
+  否则每次开机自启都会把用户正在干的事顶掉。
+- 如果业务上确实不能抢焦点（例如纯托盘程序），那就要另一条路：`ITaskbarList.AddTab(hwnd)`
+  （aardio 已有 `com.interface.ITaskbarList3`，`HrInit()` 后 `AddTab(hwnd)`）显式把按钮插进任务栏；
+  但 Alt+Tab 是否跟着出现取决于 shell，能抢前台时优先抢前台。
+- 同类症状的排查顺序：`GetWindowLong(hwnd, GWL_STYLE)` 看是否 `WS_POPUP` 且没有 `WS_CAPTION`
+  → 看 `GetForegroundWindow()` 是否曾经等于自己 → 看 `IsWindowVisible`。三者都对上就是本条。

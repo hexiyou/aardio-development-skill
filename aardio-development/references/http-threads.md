@@ -596,3 +596,43 @@ var proxyPass = function(response, request, upHost, upPort, prefix){
 
 一句话：**`simpleHttpServer` 是「管道式」的网页服务端，不是代理服务器**。
 它的 `app` 钩子可以用来做「一次性单向 HTTP 转发」，但不能把它变成网关。
+
+## 14. 服务端渲染页面里的前端过滤（内联 JS 的三条纪律）
+
+给自写的目录列表 / 数据列表加「输入关键字即时过滤」时，最省事的形态是**一次渲染完整列表 +
+内联 JS 过滤**（无后端接口、无 XHR、刷新即恢复）。aardio 里拼这段 HTML 有三条硬纪律：
+
+**① 内联 JS 里一个反斜杠都不要写。** aardio 的双引号串和单引号串都**不处理** `\` 转义
+（`"\r\n"` 是 4 个字符，`'\'` 会把后面的引号吃掉导致整段编译失败，见 `language-pitfalls.md` §9）。
+所以不要用 `replace(/[.*+?^${}()|[\]\\]/g,'\\$&')` 这类正则转义，也不要写 `\n` 拼接；
+改用 `indexOf` 做子串匹配、`split(' ')` 做多关键字 AND：
+
+```aardio
+'<script>(function(){var q=document.getElementById("q"),rows=[].slice.call(document.querySelectorAll("tbody tr"));'
+++ 'function apply(){var ks=q.value.trim().toLowerCase().split(" ").filter(function(s){return s.length>0;});'
+++ 'rows.forEach(function(r){var n=r.getAttribute("data-name")||"";'
+++ 'var ok=ks.every(function(k){return n.indexOf(k)>=0;});r.style.display=ok?"":"none";});}'
+++ 'q.addEventListener("input",apply);apply();})();</script>'
+```
+
+**② 匹配字段放在 `data-*` 属性里，不要从显示文本反推。** 显示文本里可能有实体（`&amp;`）、
+空格、中文后缀截断；给每行同时输出 `data-name="<小写文件名><目录再加/>"`，属性值一律
+`string.html.escape`。要按类型/大小筛，就再加 `data-kind` / `data-size`，JS 侧同一套 `every()`。
+
+**③ 结构性行要单独标出来。** 「上级目录」这类固定行给 `data-up`，有搜索词时隐藏、清空时恢复，
+不然过滤后它夹在结果里很突兀；空目录干脆不渲染搜索框。
+
+按键与状态文案：`/` 或 `Ctrl+F` 聚焦（`preventDefault` 掉浏览器自带的查找）、`Esc` 清空、
+计数写 `匹配 3 / 28 项`，无命中给一行「没有匹配项」占位。
+
+**验证必须真派发 `input` 事件**（`tools/ui_search.js` + headless Edge + CDP）：
+
+```js
+// Runtime.evaluate 里：只改 value 不会触发 listener，必须补一次事件
+const q = document.getElementById('q');
+q.value = 'log';
+q.dispatchEvent(new Event('input', { bubbles: true }));
+```
+
+断言：初始全部可见 → 过滤后命中行数正确 → 多关键字是 AND（不是 OR）→ 计数文案 →
+无命中时全部隐藏 → 清空后恢复 → 子目录页的上级目录行被隐藏。

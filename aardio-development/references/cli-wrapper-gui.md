@@ -789,6 +789,31 @@ var n = winform.logBox.getLength();
 
 想让 richedit 也按 2 算，用 `getLength(true)`。
 
+### 8.6 日志框的右键菜单（用户会说"不能复制"）
+
+日志框是只读 RichEdit，**没有系统自带右键菜单**，而 `onContextMenu` 对它**静默无效**
+（`edit`/`richedit` 不混入 `win.ui.tracker`）。正确做法是挂 `wndproc[0x007B]` + `win.ui.popmenu`：
+
+```aardio
+winform.logBox.wndproc = { [0x007B/*_WM_CONTEXTMENU*/] = function(hwnd,message,wParam,lParam){
+	var x,y = ..win.getMessagePos(lParam);
+	if(x == -1 && y == -1) x,y = ..win.getMessagePos();    //菜单键
+	..win.setForeground(winform.hwnd, true);
+	var min,max = winform.logBox.getSel();                 //两个值=选区，一个值=插入点
+	var hasSel = (type(max)=="number") && (max > min);
+	var menu = ..win.ui.popmenu(winform);
+	menu.add(hasSel ? "复制选中" : "复制全部日志", function(id){
+		if(hasSel){ winform.logBox.copy(); } else { exportAllLog(); }
+	});
+	menu.popup(x, y, true);
+	menu.close();
+	return 0;
+}};
+```
+
+完整项（全选 / 导出 / 打开日志目录）与选区单位、`::SetFocus` 陷阱见
+`gui-and-project.md` §3.2。
+
 ---
 
 ## 9. 停止与中断

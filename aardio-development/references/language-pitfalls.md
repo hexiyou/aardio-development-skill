@@ -1004,3 +1004,110 @@ user32.SendMessageW(logbox, 0x04DE, 0, ctypes.byref(POINT(0, 0)))   # EM_SETSCRO
 只有被系统"编组"的消息（`WM_GETTEXT` / `WM_SETTEXT` / `CB_GETLBTEXT` 等）才跨进程安全；
 纯数值参数的消息（`WM_VSCROLL` / `CB_SETCURSEL` / `WM_KEYDOWN`）也安全。
 
+## 33. `fsys.dlg.save` 第 5 位是 `flag`，不是文件名 → `perform arithmetic on 'flag'`
+
+`fsys.dlg.save` 的真实签名（`lib/fsys/dlg.aardio:141`）：
+
+```aardio
+save = function(filter, title, initialDir, hwndOwner, flag = 0, defFile){ ... }
+//                                                    ↑ 第5位是数字常量     ↑ 第6位才是默认文件名
+```
+
+把默认文件名当第 5 位传进去（很自然，因为前 4 位刚好都能对上都想要的东西），会在
+`ofn.flags = 0x80000 /*_OFN_EXPLORER*/ | flag`（:169）炸：
+
+```
+perform arithmetic on local 'flag' (string)
+```
+
+**正确写法是用包装好的 `saveOp`**——它固定带 `OFN_OVERWRITEPROMPT`，第 5 位就是默认文件名：
+
+```aardio
+var path = ..fsys.dlg.saveOp("日志文件|*.log;*.txt|所有文件|*.*|", "导出运行日志",
+    logDir, winform.hwnd, defName);          //(filter,title,initialDir,hwndOwner,defFile)
+if(!path) return;                            //用户取消 = null
+```
+
+两个连带问题：
+
+- **`initialDir` 不存在时，系统会弹"文件名无效"**（不是 aardio 报错，是 shell 对话框拒绝该路径）。
+  弹框前先 `ensureDir(dir)`；测试脚本也要先 `os.makedirs`，否则每次自动化都卡在这个提示框上；
+- `save` 里对 `initialDir` / `hwndOwner` / `flag` / `defFile` 有一堆 **Deprecated 位置兼容判断**
+  （:144-153，靠类型和 `hwnd` 键猜你的意图）。别利用它，按签名老实传，否则换个版本就翻车。
+
+## 34. 窗口过程里的异常，aardio 只弹一次框，之后静默失效
+
+`winform.xxx.wndproc` 里抛出的异常会被 aardio 转成 `RAW CALLBACK ERROR` 模态框。关键在于：
+**同一个位置只弹一次**。第二次再走到同一条出错语句时既不弹框也不打印，功能就是"没反应"。
+
+用户视角的报障因此长这样：
+
+> "第一次点报错，忽略错误提示后再点一次，全选能用了，但导出按钮毫无反应。"
+
+实际是：第一次点 → 抛错弹框；第二次点 → 同一处抛错但静默，而且**出错语句之前的副作用已经生效**
+（`selectAll()` 在报错行之前，所以"看着正常"），之后的语句全被跳过（对话框永远弹不出来）。
+
+两条纪律：
+
+```aardio
+//① 回调一律 try/catch，并把异常写进自己的日志（IDE 关闭后这是唯一线索）
+try{ doWork(); }
+catch(e){ try{ uiLog("err", tostring(e)); }catch(e2){} }
+
+//② 别用"再点一次看看"来判断修好了没有 —— 要验的是那一次调用的完整结果（文件落盘/状态变化）
+```
+
+排查顺序：先看有没有 `RAW CALLBACK ERROR` 的历史截图/日志，再在可疑回调**第一行**写
+`string.save(调试文件, "enter")`，看它到底有没有进去、停在哪一句。
+
+## 35. `string.rep` 不存在；`string.repeat(n, s)` 的参数顺序是反的
+
+其他语言都是 `rep(s, n)`，aardio 是**先次数后内容**，而且函数名是 `repeat`：
+
+```aardio
+var line = ..string.repeat(20, "-");      //✓ 20 个 "-"
+var line = ..string.rep("-", 20);         //✗ rep 不存在 → 调 null
+```
+
+调用不存在的函数报的是 `Attempt to call: null`，**但如果在定时器/事件回调里，异常会被吞成
+"这段功能整体没反应"**（同 §34 的"只弹一次"效应）。判断方法一样：在回调开头落一个心跳文件。
+
+## 36. `::` 是内核/全局命名空间，界面函数取不到就是 `null`
+
+`::SendMessage`、`::PtInRect`、`::GetClientRect` 能用，是因为 aardio 在 `::` 下额外声明了一层
+user32/kernel32 的常用 API；**没被声明过的就是 null**，调用时报得莫名其妙：
+
+```aardio
+::SetFocus(box.hwnd);        //✗ call 'SetFocus' (type: null)   ← SetFocus 没在 :: 里
+..win.setFocus(box.hwnd);    //✓ 界面层面用 win.* 封装
+```
+
+同类：`win.getFocus` 这类界面函数都有 `win.*` 封装，别假设 user32 全员都能从 `::` 里取到——
+`::` 下只覆盖了被显式声明的那批。判断规律：**`win.*` 里有同名封装就用封装**，别硬套 `::`。
+
+延迟同理：`::Sleep(1200)` 是 null（`Sleep` 也没声明），要等用 `..win.delay(1200)`
+（内部 `peekMessage`+`dispatch`，会泵消息）或 `..thread.delay(ms)`（纯睡，不泵消息）。
+被 `try/catch` 包着的时候，这个 null 调用只会让"等待"变成"不等"，
+表现为"探针跑得飞快但界面状态全是旧的"——很像控件没反应，其实是没等。
+
+## 37. 事件回调的返回值：`null` 才等于「没处理」，`false` 是「已处理，别管了」
+
+`win.ui` 的消息分发是这一行（`lib/win/ui/_.aardio:275`）：
+
+```aardio
+var result = proc(this,hwnd,message,wParam,lParam)
+if( result !== null ) return result;      //← 只把 null 当"未处理"
+return this._defWindowProc(hwnd,message,wParam,lParam);
+```
+
+所以**返回 `false` 会阻止系统默认处理**，而不是"返回 false 表示不做"。
+两类回调的语义又刚好相反，坑就在这儿：
+
+| 回调 | 想"放行/取消" | 想"拦截" |
+| --- | --- | --- |
+| `onClose` | `return true`（真的关） | `return false`（取消关闭，`_.aardio:773` 特判） |
+| `onMinimize` | **不返回**（`null`，走默认最小化） | `return true`（取消最小化，改成隐藏到托盘） |
+
+`onMinimize` 里写 `return false` 的实际表现：点标题栏最小化按钮**毫无反应**，
+窗口既不最小化也不隐藏，日志里也没有任何异常——因为消息被当成"已处理"了。
+同类风险：任何自己挂的 `wndproc[msg]` 处理函数，不想接管就别 `return` 任何值。
