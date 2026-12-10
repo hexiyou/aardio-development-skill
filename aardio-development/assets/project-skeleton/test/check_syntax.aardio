@@ -1,0 +1,60 @@
+//test/check_syntax.aardio —— 全工程「语法体检」：把每个 .aardio 编译一遍，只报编译错误
+//
+//【为什么需要它】
+//  aardio 的编译期错误（语法错）**不弹框、不写日志**，只闪一下 IDE 状态栏的
+//  「脚本错误 <行号>:」。于是「脚本没反应」最常见的死法是：
+//      日志文件根本没被创建  ← 因为第一行 string.save 都没执行
+//  而这个脚本让你用一条能自动跑的路径拿到完整报错：
+//      {Line}:#3 / {Error}:The first letter of ... / {Near}:'<constant>'
+//
+//【原理】
+//  loadcode(code, "=" ++ path) 只做**编译**，返回 (函数, 错误信息)，**不会执行**代码
+//  （实测：被编译的文件里写 string.save(...) 也不会落下副作用文件）。
+//  编译失败时函数是 null，第二个返回值是带 {Error}/{Line}/{File}/{Near} 的多行文本。
+//
+//【跑法】
+//  python <技能目录>/scripts/aardio_ide.py run default.aproj test/check_syntax.aardio
+//  读 test/check_syntax.log，末行必须是：[SUMMARY] files=N err=0
+//
+//【注意】
+//  1. 追加写文件用 string.save(path, text, true) —— **string.append 不存在**；
+//  2. 变量不要叫 self（保留字，报 {Expected}:'<name>' {Near}:'self'）；
+//  3. 这个脚本自己写错时，用 4 行引导脚本定位（见 references/verification.md 陷阱 14）；
+//  4. 要检查的目录按工程实际改 targets，别把 dist/ 之类放进来自找麻烦。
+
+import fsys;
+
+var logPath = io.fullpath("/test/check_syntax.log");
+string.save(logPath, "");
+
+var selfPath = io.fullpath("/test/check_syntax.aardio");
+var targets = {"/main.aardio"; "/lib"; "/test"};
+var total, bad = 0, 0;
+
+var check = function(p){
+	if(p == selfPath) return;
+	var code = string.load(p);
+	if(!code) return;
+	total++;
+	var f, e = loadcode(code, "=" ++ p);
+	if(!f){
+		bad++;
+		string.save(logPath, "ERR " ++ p ++ '\r\n' ++ tostring(e) ++ '\r\n', true);
+	}
+}
+
+for(i=1;#targets;1){
+	var rel = targets[i];
+	var full = io.fullpath(rel);
+	if(!io.exist(full)) continue;
+	if(string.right(rel, 7) == ".aardio"){
+		check(full);
+	}
+	else {
+		fsys.enum(full, "*.aardio", function(dir, filename, fullpath, findData){
+			if(filename) check(fullpath);
+		});
+	}
+}
+
+string.save(logPath, "[SUMMARY] files=" ++ tostring(total) ++ " err=" ++ tostring(bad) ++ '\r\n', true);

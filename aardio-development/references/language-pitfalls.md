@@ -425,6 +425,16 @@ Can't modify the constant : 'POINT'
 
 修法：加业务前缀（`dxPoint`、`dxRect`），或直接用内联匿名 `struct` 规避。
 
+**另有一批是「保留字」，连当局部变量都不行**（报错完全不提"保留字"）：
+
+```aardio
+var self = io.fullpath("/test/x.aardio");   //✗ {Expected}:'<name>'  {Near}:'self'
+var selfPath = io.fullpath("/test/x.aardio");   //✓
+```
+
+实测于 aardio v46.46.6：`self` 会报 `{Error}:`（空）+ `{Expected}:'<name>'` + `{Near}:'self'`。
+同类可用的替代名：`me`、`selfPath`、`thisCtrl`。`this` 在方法体里是隐式参数，也别当变量名用。
+
 ## 15. 类还没声明就挂静态成员 / 实例方法与静态同名（会崩进程）
 
 aardio 的「静态成员」本质上就是**往类表上赋值**，所以有两件事必须按顺序、按名字小心处理。
@@ -1085,6 +1095,29 @@ user32/kernel32 的常用 API；**没被声明过的就是 null**，调用时报
 同类：`win.getFocus` 这类界面函数都有 `win.*` 封装，别假设 user32 全员都能从 `::` 里取到——
 `::` 下只覆盖了被显式声明的那批。判断规律：**`win.*` 里有同名封装就用封装**，别硬套 `::`。
 
+**`::` 只认「大写开头的全局常量名」，这条限制的报错完全看不出原因**：
+
+```aardio
+::win.getStyle(h);          //✗ 编译错误：
+                            //  The first letter of the reserved constant name must be capitalized!
+..win.getStyle(h);          //✓ 命名空间成员：裸名或 .. 前缀
+```
+
+即 `::` 后面那一段会被当**保留常量**解析，小写开头的标识符直接判语法错。
+同一类报错还会在你写错 API 名时出现 —— 因为它先去词法层报错，不会告诉你"函数不存在"。
+
+顺带记牢界面查询 API 的**真实名字**（写错也报上面那条，很容易误判成语法问题）：
+
+| 想要 | 正确写法 | 不存在的写法 |
+| --- | --- | --- |
+| 窗口类名 | `win.getClass(hwnd)` → `"Button"` / `"Edit"` / `"AARDIO_FORM"` | ~~`win.getClassName`~~ |
+| 窗口样式位 | `win.getStyle(hwnd)`（= `GetWindowLong(GWL_STYLE)`，可传掩码） | ~~`win.getStyleBits`~~ |
+| 扩展样式位 | `win.getStyleEx(hwnd, 掩码)` | ~~`win.getExStyle`~~ |
+| 窗口图标 | 没有封装，见 `gui-styling.md` §11.8 | — |
+
+源码位置：`lib/win/_.aardio:61`（getStyle）/`:68`（getStyleEx）/`:151-153`（getClass）。
+注意 `getStyle` 的第二个参数是**掩码**，`win.getStyle(h, 0xF)` 直接得到低 4 位。
+
 延迟同理：`::Sleep(1200)` 是 null（`Sleep` 也没声明），要等用 `..win.delay(1200)`
 （内部 `peekMessage`+`dispatch`，会泵消息）或 `..thread.delay(ms)`（纯睡，不泵消息）。
 被 `try/catch` 包着的时候，这个 null 调用只会让"等待"变成"不等"，
@@ -1111,3 +1144,83 @@ return this._defWindowProc(hwnd,message,wParam,lParam);
 `onMinimize` 里写 `return false` 的实际表现：点标题栏最小化按钮**毫无反应**，
 窗口既不最小化也不隐藏，日志里也没有任何异常——因为消息被当成"已处理"了。
 同类风险：任何自己挂的 `wndproc[msg]` 处理函数，不想接管就别 `return` 任何值。
+
+## 38. 控件的 `wndproc` 表：**4 个参数**、`this` 没绑定、表键必须归一化
+
+想在控件默认过程之外接一条消息（典型：把 `BS_OWNERDRAW` 弄丢的 `BM_GETCHECK` 接回来），
+写法是给控件挂一个「消息 ID → 函数」的表：
+
+```aardio
+ctrl.wndproc = {
+	[0x00F0/*_BM_GETCHECK*/] = function(hwnd, message, wParam, lParam){
+		if(STATE[_key(hwnd)].checked) return 1;
+		return 0;
+	};
+}
+```
+
+下面三个坑**叠在一起**，症状全都长成「钩子好像没生效」：
+
+### 38.1 处理器是 4 个参数，写成 5 个也不会报错
+
+```aardio
+function(ctrl, hwnd, message, wParam, lParam)   //✗ 多了 ctrl
+function(hwnd, message, wParam, lParam)          //✓
+```
+
+多写一个参数**没有任何报错**，实参整体右移一位：形参 `hwnd` 里其实是 `message` 的值。
+于是所有 `STATE[hwnd]` 查表落空、返回值全错。
+表现极迷惑：**钩子确实被调用了**（在里面写日志文件有输出），但拿到的值全是错的。
+
+判据：处理器里先落一行 `tostring(hwnd) ++ "," ++ tostring(message)`，
+如果 `message` 不等于你挂钩的那条消息号，就是参数错位（右移了）。
+
+> 窗体那边的 raw 字段是另一个名字：`win[["wndproc__"]]`（4 参），控件才是表式 `wndproc`。
+
+### 38.2 `this` 在这条链里**没有绑定**
+
+`win.ui.tracker` 里能用 `this`，是因为它 ctor 里写了 `this = ctrl`（一个闭包变量），
+不是语言给的动态 `this`。照抄就会踩：
+
+```aardio
+[custom] = function(hwnd, msg, w, l){ this.redraw(); }    //✗ this 是 null → 抛异常，还被 §34 吞掉
+[custom] = function(hwnd, msg, w, l){ ctrl.redraw(); }    //✓ 用外层闭包捕获的控件
+```
+
+### 38.3 表键要 `tonumber()` 归一化（`addr` ≠ 整数）
+
+`ctrl.hwnd` 是 **`addr`（指针型）**，回调形参里的 `hwnd` 是**普通整数**，两者当表键**不相等**：
+
+```aardio
+var STATE = {};
+STATE[ctrl.hwnd] = st;          //键是 addr
+// 回调里 STATE[hwnd] === null  ← 明明同一个窗口
+```
+
+统一入口：
+
+```aardio
+_key = function(x){
+	if(!x) return 0;
+	if(type(x) == type.table && x.hwnd) x = x.hwnd;   //允许直接传控件对象
+	var n = tonumber(x);
+	if(n === null) return 0;
+	return n;
+};
+```
+
+### 38.4 排查顺序（别一上来怀疑机制）
+
+1. 先在表里放一条**自定义消息**（如 `0x464`）返回 `42`，外部 `::SendMessageInt` 去问；
+   拿到 42 → 机制是通的，问题在参数位置或表键类型（§38.1 / §38.3）。
+2. 拿到 null → 表根本没挂上：控件对象是否被 `redraw()`/重建替换过；
+   或赋值时写成了 `ctrl.wndproc[msg] = fn`（**这是在读一个不存在的表再写**，不会合并）。
+3. 想「不接管」就别 `return` 任何值（`null` 才等于未处理，见 §37）。
+
+### 38.5 为什么需要它：`BS_OWNERDRAW` 会弄丢 `BM_GETCHECK`/`BM_SETCHECK`
+
+给 `BUTTON` 加 `BS_OWNERDRAW`（样式低 4 位 `0xB`）之后它**不再是 `BS_AUTOCHECKBOX`**，
+系统不再维护勾选态：`BM_GETCHECK` 恒返回 0，`BM_SETCHECK` 无效，
+连 aardio 自己的 `ctrl.checked` 也恒为 `false`。
+要么用 §38 的表把这两条消息接回来，要么所有读写都走自己的 `theme.check/isChecked`。
+完整做法与为什么不用 plus 控件，见 `gui-styling.md` §11.3。

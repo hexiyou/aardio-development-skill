@@ -1,0 +1,600 @@
+//assets/native-theme-skin/theme.aardio —— 蓝白主题：把**原生控件**画成现代扁平样式
+//
+//【为什么不改成无边框窗口】
+//  主窗口保留系统边框/标题栏，等于把下面这些全部交给系统，一行代码都不用写：
+//    · 拖四条边/四角改大小、双击标题栏最大化、贴边分屏、Aero Snap
+//    · 标题栏右键系统菜单（还原/移动/大小/最小化/最大化/关闭）
+//    · Alt+Space、Alt+F4、任务栏缩略图、多显示器间拖动时的 DPI 切换
+//  这些正是"自绘标题栏"方案要自己重实现、且最容易做漏的东西。所以这里只改
+//  **客户区里控件的长相**，窗口壳体保持原样。
+//
+//【三条实现路线，都选最保守的】
+//  1. 按钮：**保留 BUTTON 控件**，只加 BS_OWNERDRAW（创建时 ownerDraw=true）自绘。
+//     - 关键收益：BM_CLICK / BN_CLICKED / 键盘空格 / Tab 焦点 / 默认按钮 / WS_DISABLED
+//       全部还是系统行为，tools/ 下那批靠 PostMessage(BM_CLICK) 点按钮的验收脚本
+//       一行都不用改（换 plus 控件就得把它们全改成模拟鼠标）。
+//     - 悬停态系统不管（OWNERDRAW 只在状态变化时发 WM_DRAWITEM），自己用 TrackMouseEvent 补。
+//       ⚠ 不能用 win.ui.tracker：它对 BUTTON 会让 oncommand 一次点击响两次（见 _attach 注释）。
+//  2. 输入框：**保留 EDIT 控件**（去掉边框、白底），圆角外框由 bkplus 画在窗体背景上。
+//     - 圆角不能画在 EDIT 自己身上：EDIT 是矩形窗口，会把四个圆角"切方"。
+//       把外框画在**窗体背景**、EDIT 内缩 3px 之后，EDIT 的直角落在白色填充内部，
+//       边框一个像素都不缺（这是这套方案成立的关键，别把外框改成 EDIT 的子窗口）。
+//  3. 复选/单选框：同样是 BUTTON + BS_OWNERDRAW，勾用 GDI+ 折线画。
+//     - 不用图标字体（FontAwesome）画勾：注册字体要么广播 WM_FONTCHANGE（会把
+//       别人拖到屏幕外的终端窗口挤回来），要么自己 AddFontResourceEx + 私有字体族，
+//       为了一个勾不值当；折线还能精确控制粗细和圆头。
+//
+//【文字为什么用 GDI 画而不是 GDI+】
+//  实测：GDI+ 的 drawString 在这个场景会画出重影（同一个字像被画了两遍、边缘发灰），
+//  换成 GDI 的 DrawText + CreateFontIndirect 立刻正常，而且走系统 ClearType，
+//  和旁边的原生控件（状态栏文字、菜单）观感一致。
+//  注意顺序：GDI+ 画完外框要**先 delete 画板**（flush 到 DC），再换 GDI 画字。
+//
+//颜色只有一处真相：ARGB 表（0xAARRGGBB）。GDI+ 直接用；
+//填到 COLORREF 属性/API 上要 bgr() 转 —— 只有 bgcolor 属性会自己识别 ARGB，
+//color 属性和 GDI 的 SetTextColor 都不认，写错了就是"蓝色变棕色"。
+
+import gdip;
+import gdip.graphics;
+import gdip.solidBrush;
+import gdip.pen;
+import gdip.path;
+import win.ui.ctrl.edit;
+import win.ui.ctrl.bkplus;
+
+namespace native.theme;
+
+//自己声明 TrackMouseEvent，不为了一个 API 去 import 整个 win.ui.tracker
+//（放在 namespace 之后：文件顶部的 var 属于"外层脚本作用域"，namespace 里的函数
+// 引用它容易出作用域问题；和 STATE 放在一起最稳）
+var _trackMouseEvent = ::User32.api("TrackMouseEvent", "bool(struct& lpEventTrack)");
+
+//圆角半径（按钮/输入框统一，实际使用时乘 DPI 系数）
+RADIUS = 7;
+
+ARGB = {
+	primary       = 0xFF2D6CDF;   // 主按钮
+	primaryHover  = 0xFF3C7BEA;
+	primaryDown   = 0xFF1F55B8;
+	onPrimary     = 0xFFFFFFFF;
+
+	white         = 0xFFFFFFFF;
+	hover         = 0xFFF1F5FD;   // 次级按钮悬停
+	down          = 0xFFE4EDFB;
+	disabledBg    = 0xFFF7F9FC;
+
+	subtle        = 0xFFF6F8FB;   // 状态栏底
+	divider       = 0xFFE6EAF2;   // 1px 分隔线
+	border        = 0xFFD3DAE5;   // 输入框常态边
+	borderHover   = 0xFFB7C7E4;
+	borderFocus   = 0xFF2D6CDF;
+	borderDisabled= 0xFFEDF0F5;
+
+	text          = 0xFF3D4A5C;
+	textMuted     = 0xFF6B7686;
+	textDisabled  = 0xFFA9B3C4;
+};
+
+//按钮皮肤：三种足够表达这个界面里的层级
+var SKIN = {
+	primary = {
+		bg = {normal = ARGB.primary; hover = ARGB.primaryHover; down = ARGB.primaryDown; disabled = ARGB.disabledBg};
+		fg = {normal = ARGB.onPrimary; hover = ARGB.onPrimary; down = ARGB.onPrimary; disabled = ARGB.textDisabled};
+		border = false;
+	};
+	ghost = {
+		bg = {normal = ARGB.white; hover = ARGB.hover; down = ARGB.down; disabled = ARGB.disabledBg};
+		fg = {normal = ARGB.text; hover = ARGB.primary; down = ARGB.primaryDown; disabled = ARGB.textDisabled};
+		border = true;
+	};
+	danger = {
+		bg = {normal = 0xFFFFF7F7; hover = 0xFFFDECEC; down = 0xFFF9DADA; disabled = ARGB.disabledBg};
+		fg = {normal = 0xFFD64545; hover = 0xFFC32E2E; down = 0xFFAD2323; disabled = ARGB.textDisabled};
+		border = true;
+		borderColor = {normal = 0xFFF3CDCD; hover = 0xFFE39C9C; down = 0xFFE39C9C; disabled = ARGB.borderDisabled};
+	};
+};
+
+//控件状态按 hwnd 存，不往控件对象上挂自定义字段（控件的属性表不保证能收任意键）
+var STATE = {};
+
+//STATE 的键统一归一化成普通整数。
+//⚠ 必须归一化（实测踩过）：ctrl.hwnd 是 addr（指针型），而 wndproc 回调里拿到的
+//  hwnd 是普通整数，两者当表键**不相等**。不归一化的表现很迷惑 —— 钩子明明被调用了
+//  （同一张表里放个自定义消息，返回 42 一切正常），但 BM_GETCHECK 恒返回 0，
+//  因为处理器里 STATE[hwnd] 取不到东西。传控件对象或裸 hwnd 都行。
+_key = function(x){
+	if(!x) return 0;
+	if(type(x) == type.table && x.hwnd) x = x.hwnd;
+	var n = tonumber(x);
+	if(n === null) return 0;
+	return n;
+};
+
+var _bgr, _font, _text, _fontOf, _roundRect, _drawButton, _drawCheck, _attach, _fastPos;
+
+//-------------------------------- 小工具 --------------------------------
+//ARGB -> COLORREF（0x00BBGGRR）。color 属性与 GDI 的 SetTextColor 都不认 ARGB。
+_bgr = function(argb){
+	var r = (argb >> 16) & 0xFF;
+	var g = (argb >> 8) & 0xFF;
+	var b = argb & 0xFF;
+	return (b << 16) | (g << 8) | r;
+}
+bgr = _bgr;
+
+//统一字体：每个控件都要显式写，win.form 的 font 不继承给子控件
+_font = function(h, weight, name){
+	return ..LOGFONT(
+		h = h : -13;
+		weight = weight : 400;
+		name = name : "Microsoft YaHei UI";
+		quality = 3;   // 灰度抗锯齿
+	);
+}
+font = _font;
+
+//取控件的实际字体句柄（缓存；DPI 变化时自动重建）
+_fontOf = function(ctrl, st){
+	var lf;
+	if(ctrl.getFont) lf = ctrl.getFont(true);
+	else lf = ctrl.font;
+
+	if(!lf) return null;
+
+	if(!st.hfont || st.lfH != lf.h || st.lfName != lf.name){
+		if(st.hfont) ::DeleteObject(st.hfont);
+		st.lfH = lf.h;
+		st.lfName = lf.name;
+		st.hfont = ::CreateFontIndirect(lf);
+	}
+	return st.hfont;
+}
+
+//在 hdc 上画一行文字（GDI，走系统 ClearType）。rc 是 ::RECT，客户区坐标。
+_text = function(hdc, text, hfont, colorRef, rc, align){
+	if(!text || !#text || !hfont) return;
+
+	var old = ::SelectObject(hdc, hfont);
+	::SetTextColor(hdc, colorRef);
+	::SetBkMode(hdc, 1/*_TRANSPARENT*/);
+
+	var s = ..string.toUtf16(text);
+	var flags = 0x20/*_DT_SINGLELINE*/ | 0x4/*_DT_VCENTER*/;
+	if(align == "center") flags = flags | 0x1/*_DT_CENTER*/;
+	elseif(align == "right") flags = flags | 0x2/*_DT_RIGHT*/;
+	else flags = flags | 0x10/*_DT_LEFT*/;
+
+	::DrawText(hdc, s, #s / 2, rc, flags);
+
+	::SelectObject(hdc, old);
+}
+
+//圆角矩形描边：GDI+ 的 1px 线落在整数坐标上会糊成 2px，必须 +0.5
+_roundRect = function(g, x, y, w, h, r, color, width){
+	var pen = ..gdip.pen(color, width : 1);
+	g.drawRoundRect(pen, x + 0.5, y + 0.5, w - 1, h - 1, r);
+	pen.delete();
+}
+
+//-------------------------------- 按钮 ----------------------------------
+_drawButton = function(ctrl, item, st){
+	var rc = item.rcItem;
+	var w, h = rc.right - rc.left, rc.bottom - rc.top;
+	if(w <= 0 || h <= 0) return;
+
+	var sx = st.sx;
+	var sk = st.skin;
+
+	//itemState 是位标志；这里一律 if/else 选色，不用三元
+	//（aardio 三元真分支落到假值会被吞，颜色正好撞上 0 就静默错色）
+	var disabled = (item.itemState & 0x4/*_ODS_DISABLED*/) ? true : false;
+	var down     = (item.itemState & 0x1/*_ODS_SELECTED*/) ? true : false;
+	var focus    = (item.itemState & 0x10/*_ODS_FOCUS*/) ? true : false;
+
+	var bg, fg;
+	if(disabled){ bg = sk.bg.disabled; fg = sk.fg.disabled; }
+	elseif(down){ bg = sk.bg.down; fg = sk.fg.down; }
+	elseif(st.hover){ bg = sk.bg.hover; fg = sk.fg.hover; }
+	else { bg = sk.bg.normal; fg = sk.fg.normal; }
+
+	var g = ..gdip.graphics(item.hDC);
+	g.smoothingMode = 4/*_GdipSmoothingModeAntiAlias*/;
+	g.pixelOffsetMode = 4/*_PixelOffsetModeHalf*/;
+
+	var r = ..math.floor(RADIUS * sx);
+
+	//圆角外的四个角必须自己刷成容器底色，否则会残留上一次的像素（黑角/上一帧的边框）
+	var clear = ..gdip.solidBrush(st.parentBg);
+	g.fillRect(clear, 0, 0, w, h);
+	clear.delete();
+
+	var brush = ..gdip.solidBrush(bg);
+	g.fillRoundRect(brush, 0, 0, w, h, r);
+	brush.delete();
+
+	if(sk.border){
+		var bc;
+		if(sk.borderColor){
+			if(disabled) bc = sk.borderColor.disabled;
+			elseif(down) bc = sk.borderColor.down;
+			elseif(st.hover) bc = sk.borderColor.hover;
+			else bc = sk.borderColor.normal;
+		}
+		else {
+			if(disabled) bc = ARGB.borderDisabled;
+			elseif(down) bc = ARGB.borderFocus;
+			elseif(st.hover) bc = ARGB.borderHover;
+			elseif(focus) bc = ARGB.borderFocus;
+			else bc = ARGB.border;
+		}
+		_roundRect(g, 0, 0, w, h, r, bc);
+	}
+
+	//GDI+ 画完先释放画板（flush 到 DC），再用 GDI 画字
+	g.delete();
+
+	//左右各留 2px：像"访问"这种两字按钮贴边会显得挤
+	var trc = ..RECT(2, 0, w - 2, h);
+	_text(item.hDC, ctrl.text, _fontOf(ctrl, st), _bgr(fg), trc, "center");
+}
+
+//-------------------------------- 复选框 --------------------------------
+_drawCheck = function(ctrl, item, st){
+	var rc = item.rcItem;
+	var w, h = rc.right - rc.left, rc.bottom - rc.top;
+	if(w <= 0 || h <= 0) return;
+
+	var sx = st.sx;
+	var disabled = (item.itemState & 0x4/*_ODS_DISABLED*/) ? true : false;
+	var checked = st.checked ? true : false;
+
+	var g = ..gdip.graphics(item.hDC);
+	g.smoothingMode = 4;
+	g.pixelOffsetMode = 4;
+
+	var clear = ..gdip.solidBrush(st.parentBg);
+	g.fillRect(clear, 0, 0, w, h);
+	clear.delete();
+
+	var box = ..math.floor(16 * sx);
+	var by = ..math.floor((h - box) / 2);
+	var bx = 0;
+	var r = ..math.floor(4 * sx);
+
+	var bgColor;
+	if(checked){
+		if(disabled) bgColor = 0xFFCBD5E6;
+		elseif(st.hover) bgColor = ARGB.primaryHover;
+		else bgColor = ARGB.primary;
+	}
+	else {
+		if(disabled) bgColor = ARGB.disabledBg;
+		elseif(st.hover) bgColor = ARGB.hover;
+		else bgColor = ARGB.white;
+	}
+
+	var brush = ..gdip.solidBrush(bgColor);
+	g.fillRoundRect(brush, bx, by, box, box, r);
+	brush.delete();
+
+	//边框：选中时和底色同色（视觉上等于没边框，纯色块更干净）
+	var bc;
+	if(checked) bc = bgColor;
+	elseif(disabled) bc = ARGB.borderDisabled;
+	elseif(st.hover) bc = ARGB.borderHover;
+	else bc = ARGB.border;
+	_roundRect(g, bx, by, box, box, r, bc);
+
+	//勾：两段折线 + 圆头（比字体字形好控粗细，也不依赖图标字体）
+	if(checked){
+		var penw = 1.8 * sx;
+		if(penw < 1) penw = 1;
+		var pen = ..gdip.pen(disabled ? 0xFFF2F5FA : ARGB.white, penw);
+		pen.startCap = 2/*_LineCapRound*/;
+		pen.endCap = 2/*_LineCapRound*/;
+		pen.lineJoin = 2/*_LineJoinRound*/;
+
+		var p = ..gdip.path();
+		var x1, y1 = bx + box * 0.27, by + box * 0.52;
+		var x2, y2 = bx + box * 0.43, by + box * 0.68;
+		var x3, y3 = bx + box * 0.75, by + box * 0.34;
+		p.addLine(x1, y1, x2, y2);
+		p.addLine(x2, y2, x3, y3);
+		p.draw(g, pen);
+		p.delete();
+		pen.delete();
+	}
+
+	g.delete();
+
+	var tx = box + ..math.floor(8 * sx);
+	if(tx < w){
+		var trc = ..RECT(tx, 0, w, h);
+		_text(item.hDC, ctrl.text, _fontOf(ctrl, st), _bgr(disabled ? ARGB.textDisabled : ARGB.text), trc, "left");
+	}
+}
+
+//-------------------------------- 公共装配 --------------------------------
+//hooks 是"额外要接的消息"，键为消息 ID、值为回调；和悬停那几条一起**一次性**装进
+//同一个 wndproc 表（不分开赋值，避免依赖"追加式赋值会合并"这种隐式行为）。
+_attach = function(ctrl, st, painter, hooks){
+	STATE[_key(ctrl)] = st;
+
+	ctrl.onDrawItem = function(item, sx, sy){
+		st.sx = (sx && sx > 0) ? sx : 1;
+		painter(ctrl, item, st);
+	};
+
+	//悬停态：BS_OWNERDRAW 只在状态变化时发 WM_DRAWITEM，鼠标移上去系统不管，所以自己跟。
+	//
+	//⚠ 这里**不能用 win.ui.tracker**（实测踩过，别再换回去）：
+	//  tracker 的 WM_LBUTTONUP 处理里有一句 `if(this.oncommand) this.oncommand(this.id,0)`，
+	//  然后 `return null` 让默认过程照常执行 —— 对 plus 那种"没有原生通知"的控件是对的，
+	//  但套在真正的 BUTTON 上，系统随后还会发一次 BN_CLICKED，于是 oncommand 被调用**两次**。
+	//  后果不是"多响一声"，而是后退/前进/刷新各自执行两遍（一次点击退两页）。
+	//  实测计数：纯 ownerdraw 按钮 1 次、加了 tracker 变 2 次，原生按钮 1 次。
+	//  所以这里只留 TrackMouseEvent 收 WM_MOUSELEAVE，按下态用 WM_DRAWITEM 自带的
+	//  ODS_SELECTED，不需要额外跟踪。
+	var proc = {
+		//⚠ 表式 wndproc 的处理器是 **4 个参数**（hwnd, message, wParam, lParam），
+		//  控件自己用 this 取。写成 5 个（多写一个 ctrl）会让参数整体右移一位：
+		//  hwnd 形参里其实是 message，于是 STATE 查表全部落空、BM_GETCHECK 恒返回 0。
+		//  （这个坑很隐蔽：钩子确实被调用了，只是拿到的值全错位。）
+		//  另外 this 在这条链里**没有绑定**（tracker 的 this 是它自己 ctor 里的闭包变量，
+		//  不是动态 this），所以控件一律用外层闭包捕获的 ctrl，不要用 this。
+		[0x0200/*_WM_MOUSEMOVE*/] = function(hwnd, message, wParam, lParam){
+			if(st.tracking) return;
+			st.tracking = true;
+			_trackMouseEvent({
+				INT cbSize = 16;
+				INT dwFlags = 0x2/*_TME_LEAVE*/;
+				int hwndTrack = hwnd;
+				INT dwHoverTime = 0xFFFFFFFF/*_HOVER_DEFAULT*/;
+			});
+			if(!st.hover){
+				st.hover = true;
+				ctrl.redraw();
+			}
+		};
+		[0x02A3/*_WM_MOUSELEAVE*/] = function(hwnd, message, wParam, lParam){
+			st.tracking = false;
+			if(st.hover){
+				st.hover = false;
+				ctrl.redraw();
+			}
+		};
+		//禁用态由 WM_DRAWITEM 的 ODS_DISABLED 决定，但启用/禁用切换时系统不一定重画
+		[0x000A/*_WM_ENABLE*/] = function(hwnd, message, wParam, lParam){
+			ctrl.redraw();
+		};
+	};
+	if(hooks){
+		for(k, v in hooks){ proc[k] = v; }
+	}
+	ctrl.wndproc = proc;
+
+	//建完立刻按当前状态画一次：调用处往往在创建后才设 checked / disabled，
+	//不主动重绘的话自绘控件会停在第一次画的样子
+	ctrl.redraw();
+}
+
+//给 BUTTON 控件套皮肤。kind: "primary" / "ghost" / "danger"
+//⚠ 控件创建时必须带 ownerDraw=true（决定 BS_OWNERDRAW 样式位），建完再改样式位不可靠。
+button = function(ctrl, kind){
+	if(!ctrl) return;
+	var k = kind : "ghost";
+	var sk = SKIN[k];
+	if(!sk) sk = SKIN.ghost;
+
+	return _attach(ctrl, {
+		skin = sk;
+		hover = false;
+		tracking = false;
+		sx = 1;
+		parentBg = ARGB.white;    // 圆角外刷成的颜色 = 所在容器的底色
+	}, _drawButton);
+}
+
+//给复选框套皮肤。checked 是初始勾选态。
+//
+//⚠ 这里有个反直觉的实际行为（实测得出，别改回去）：
+//   一旦给 BUTTON 加 BS_OWNERDRAW（样式值 0xB），它就**不再是** BS_AUTOCHECKBOX，
+//   系统不再维护勾选状态 —— BM_GETCHECK 永远返回 0，BM_SETCHECK 也不起作用。
+//   所以勾选状态必须自己存（STATE[hwnd].checked），点击也要自己翻。
+//
+//   为什么不用原生复选框：不 ownerDraw 的话画出来是 Win95 那种凹框 + 黑勾，
+//   和蓝白主题完全不搭；而且原生复选框不吃 bgcolor，白底窗体上会露出一块灰。
+//   为什么不用 plus 控件：plus 不响应 BM_CLICK，tools/ 里几个验收脚本靠 BM_CLICK
+//   点设置面板里的复选框，换 plus 就得全部改成模拟鼠标。
+//
+// 点击链路：BS_OWNERDRAW 按钮被点/按空格 -> 照旧发 BN_CLICKED(oncommand)，BM_CLICK 也一样，
+// 所以"真点击"和"自动化 BM_CLICK"走的是同一条路。
+//
+//【下面这段 wndproc 是必须的，别删】
+//  系统既然不再处理 BM_GETCHECK/BM_SETCHECK，那"状态对外不可见、外部想设也设不了"就成了
+//  这个控件的固有缺陷 —— 表现为：
+//    · aardio 自己的 ctrl.checked 属性（底层就是这两个消息）恒为 false；
+//    · tools/winopt_check.py 这类验收脚本靠 BM_GETCHECK 读勾选态，会一直报 FAIL；
+//    · 任何以后想"程序化设置勾选态"的代码只能记住 theme.setChecked 这个私有入口。
+//  所以这里把这两个消息接管掉：BM_GETCHECK 返回我们存的状态，BM_SETCHECK 写进去并重绘。
+//  只在需要时返回非 null，其余消息一律交回系统默认过程（CallWindowProc），
+//  不会影响 BUTTON 自己的点击/键盘/焦点处理。
+checkbox = function(ctrl, checked){
+	if(!ctrl) return;
+
+	var st = {
+		checked = checked ? true : false;
+		hover = false;
+		tracking = false;
+		sx = 1;
+		parentBg = ARGB.white;
+	};
+	//把 BM_GETCHECK / BM_SETCHECK 接回来（和悬停那几条一次性装进同一个 wndproc 表）。
+	//⚠ 这是必须的，别删：BS_OWNERDRAW 之后系统不再维护勾选态，这两个消息系统不管了，
+	//  于是状态对外完全不可见 —— aardio 自己的 ctrl.checked 恒为 false，
+	//  tools/winopt_check.py 这类验收脚本读 BM_GETCHECK 也恒得 0（回归就挂在这）。
+	//  这里自己返回/写入，等于把这个控件的对外契约补回来，其余消息仍然交回系统默认过程。
+	_attach(ctrl, st, _drawCheck, {
+		[0x00F0/*_BM_GETCHECK*/] = function(hwnd, message, wParam, lParam){
+			var s = STATE[_key(hwnd)];
+			if(s && s.checked) return 1/*BST_CHECKED*/;
+			return 0/*BST_UNCHECKED*/;
+		};
+		[0x00F1/*_BM_SETCHECK*/] = function(hwnd, message, wParam, lParam){
+			var s = STATE[_key(hwnd)];
+			if(s){
+				if(wParam != 0) s.checked = true; else s.checked = false;
+				ctrl.redraw();
+			}
+			return 0;
+		};
+	});
+
+	//⚠ 这里必须 if/else，不能写 `st.checked = st.checked ? false : true`：
+	//  aardio 的三元表达式真分支落到假值（false/0/null）时会返回假分支，
+	//  于是那句恒等于 true —— 表现为"怎么点都勾着"。实测踩过。
+	ctrl.oncommand = function(){
+		if(st.checked) st.checked = false;
+		else st.checked = true;
+		ctrl.redraw();
+	};
+
+	return ctrl;
+}
+
+//复选框勾选状态：**必须走这两个函数**（BS_OWNERDRAW 之后 BM_SETCHECK/BM_GETCHECK 已无效）
+check = function(ctrl, on){
+	if(!ctrl) return;
+	var st = STATE[_key(ctrl)];
+	if(!st) return;
+	st.checked = on ? true : false;
+	ctrl.redraw();
+}
+
+isChecked = function(ctrl){
+	if(!ctrl) return false;
+	var st = STATE[_key(ctrl)];
+	if(!st) return false;
+	return st.checked ? true : false;
+}
+
+//设「圆角外底色」：控件放在非白色容器上时（例如状态栏浅底）要改
+setParentBg = function(ctrl, argb){
+	if(!ctrl) return;
+	var st = STATE[_key(ctrl)];
+	if(!st) return;
+	st.parentBg = argb;
+	ctrl.redraw();
+}
+
+//-------------------------------- 输入框 --------------------------------
+_fastPos = function(ctrl){
+	//bkplus 原生 setPos 会 show(false)/show(true) 整个窗体，拖窗口尺寸时肉眼可见地闪；
+	//换成只改矩形 + 重新算贴图（与 styled-gui-skeleton 里的做法一致）
+	ctrl.setPos = function(x, y, cx, cy){
+		ctrl.$rect.setPos(x, y, cx, cy);
+		ctrl.saveScale();
+	};
+}
+
+//一个「现代输入框」= bkplus 圆角外框（画在窗体背景上）+ 内缩的原生 EDIT。
+//返回 {frame; edit; layout(x,y,w,h); setFocus(on); repaint()}
+//opts: {text; readonly; password; font; inset; radius; bgcolor}
+field = function(win, opts){
+	var o = opts ? opts : {};
+	var inset = o.inset : 3;
+	var radius = o.radius : RADIUS;
+
+	var frame = win.add({
+		cls = "bkplus";
+		bgcolor = o.bgcolor : ARGB.white;
+		border = {radius = radius; color = ARGB.border; width = 1;};
+	});
+	_fastPos(frame);
+
+	var edit = win.add({
+		cls = "edit";
+		text = o.text : "";
+		readonly = o.readonly;
+		password = o.password;
+		bgcolor = o.bgcolor : ARGB.white;
+		color = _bgr(ARGB.text);
+		font = o.font : _font();
+		left = 0; top = 0; right = 80; bottom = 20;
+	});
+
+	//文字左右留 7px（EM_SETMARGINS，EC_LEFTMARGIN|EC_RIGHTMARGIN）。
+	//原生单行 EDIT 内边距为 0，文字会紧贴左边缘，和外框圆角比例不搭。
+	::SendMessageInt(edit.hwnd, 0xD3/*_EM_SETMARGINS*/, 0x3, (7 << 16) | 7);
+
+	var fld = {};
+	fld.frame = frame;
+	fld.edit = edit;
+	fld.$focus = false;
+	fld.$inset = inset;
+
+	fld.layout = function(x, y, w, h){
+		frame.setPos(x, y, w, h);
+		edit.setPos(x + inset, y + inset, w - inset * 2, h - inset * 2);
+	}
+
+	//边框状态：失焦浅灰、聚焦主色（地址栏必须能一眼看出焦点在哪）
+	fld.setFocus = function(on){
+		var want = on ? true : false;
+		if(want == fld.$focus) return;
+		fld.$focus = want;
+		frame.border.color = want ? ARGB.borderFocus : ARGB.border;
+		frame.redraw();
+	}
+	fld.repaint = function(){
+		frame.redraw();
+	}
+
+	//焦点事件由 EDIT 自己发（EN_SETFOCUS / EN_KILLFOCUS）
+	edit.onFocusGot = function(){
+		fld.setFocus(true);
+	}
+	edit.onFocusLost = function(){
+		fld.setFocus(false);
+	}
+
+	//注：外框是 bkplus（无窗口、直绘），收不到鼠标消息，所以点在那 3px 边框上
+	//不会把焦点给 EDIT。这点和原生输入框的边框行为一致，不值得为它加一层窗口。
+
+	return fld;
+}
+
+//-------------------------------- 分隔线 / 色条 --------------------------------
+//1px 线用 static 就够了（它自己有窗口、有 bgcolor，不涉及圆角），比 bkplus 便宜
+hline = function(win, opts){
+	var o = opts ? opts : {};
+	return win.add({
+		cls = "static";
+		left = 0; top = 0; right = 100; bottom = 1;
+		bgcolor = o.color : ARGB.divider;
+	});
+}
+
+fill = function(win, opts){
+	var o = opts ? opts : {};
+	return win.add({
+		cls = "static";
+		left = 0; top = 0; right = 100; bottom = 10;
+		bgcolor = o.color : ARGB.subtle;
+	});
+}
+
+/**intellisense()
+native.theme = 蓝白主题：原生控件自绘（按钮/复选框 ownerDraw，输入框 bkplus 圆角外框 + 原生 EDIT）。
+native.theme.button(.(ctrl,kind) = 给 BUTTON 控件套皮肤，kind = "primary" / "ghost" / "danger"。
+native.theme.checkbox(.(ctrl,checked) = 给复选框套皮肤（勾用 GDI+ 折线画，不依赖图标字体）。
+native.theme.check(.(ctrl,on) = 设置复选框勾选态（必须用它，ctrl.checked 在 ownerDraw 下无效）。
+native.theme.isChecked(.(ctrl) = 读复选框勾选态。
+native.theme.field(.(win,opts) = 建一个输入框：返回 {frame;edit;layout(x,y,w,h);setFocus(on)}。
+!native_theme_field.edit = 原生 EDIT 控件（readonly/password/事件都在它身上）。
+native.theme.hline(.(win,opts) = 1px 分隔线（static）。
+native.theme.fill(.(win,opts) = 纯色条（static），用于状态栏底色。
+native.theme.bgr(.(argb) = ARGB -> COLORREF；color 属性和 SetTextColor 不认 ARGB，必须用它转。
+native.theme.font(.(h,weight,name) = 统一 LOGFONT（YaHei UI + 灰度抗锯齿）。
+end intellisense**/

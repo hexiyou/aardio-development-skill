@@ -1,6 +1,6 @@
 ---
 name: aardio-development
-description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、**停止后按钮仍灰/进度条不回零**、日志框越跑越卡、**日志框右键菜单不弹（onContextMenu 无效）**、**保存对话框报 perform arithmetic on 'flag'**、**第一次点报错再点就静默**、**点标题栏最小化毫无反应**、**日志不自动滚屏**、**启动后任务栏/Alt+Tab 找不到窗口**、**自检半截文件也报全绿**、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
+description: aardio 桌面程序开发与排错手册。当任务涉及编写、修改、调试 aardio 代码（.aardio / .aproj），或需要：调用 Win32 raw API / COM 接口 / 声明结构体与 vtable、用 win.form 做 Windows 图形界面、**给已有的命令行工具（CLI）套一个批量/带实时日志的 GUI 外壳**（32 位宿主驱动 64 位子进程、process.popen 管道读写、工作线程攒批回传、选项持久化、停止中断、绿色便携打包）、**美化窗口界面**（无边框自绘标题栏、窗口阴影、白色圆角卡片、plus 皮肤/hover/选中态、FontAwesome 字体图标、统一字体）、**只美化控件内部而不换窗口壳体**（保留系统标题栏与原生 `Button`/`Edit` 类，用 `BS_OWNERDRAW` 自绘按钮/复选框、圆角输入框、程序图标 `.ico`）、**排版与自适应布局**（文字发虚、控件重影/残影、最大化后控件散架、成组按钮被拉开、**缩放/最大化卡顿半秒到一秒**、**程序启动后系统里其他程序的窗口被挤回屏幕内**）、用 wsock.tcp.simpleHttpServer 起 HTTP 服务或流式推送、在 simpleHttpServer 上给某个子路由做反向代理（转发到另一个后端服务）、开线程与 thread.table 跨线程通信、把功能封装进 lib 用户库以便迁移、做 DXGI 屏幕采集与推流、设计与浏览器/其它语言逐字节对齐的二进制线格式（字节序、结构体对齐、kind/flags、自检断言）、通过 WM_COPYDATA 驱动 aardio IDE 运行调试打包、或排查 namespace not found!、Can't modify the constant、Attempt to call: table、Expected:pointer Got:number、tostring Bad argument、结构体尺寸错位、**窗口最大化/拖动缩放后控件错位散架（anchors 布局）**、未找到扩展库、工作线程读不到文件、工作线程跑完不回调导致按钮卡死、**停止后按钮仍灰/进度条不回零**、日志框越跑越卡、**日志框右键菜单不弹（onContextMenu 无效）**、**保存对话框报 perform arithmetic on 'flag'**、**第一次点报错再点就静默**、**点标题栏最小化毫无反应**、**日志不自动滚屏**、**启动后任务栏/Alt+Tab 找不到窗口**、**自检半截文件也报全绿**、**自绘复选框的 BM_GETCHECK / ctrl.checked 恒为 0**、**自绘按钮点一次执行两遍**、**脚本一行日志都没写、也不弹框（语法错误只在 IDE 状态栏）**、**任务栏/标题栏还是默认图标**、打包后嵌入资源失效、三元被 0 吃掉、string.byte 栈溢出、双引号里 \r\n 不生效、try 里的 return 不返回外层函数 等问题时，使用本技能。
 agent_created: true
 ---
 
@@ -60,7 +60,7 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 - 实在想要「开箱即用」的封装，另写一个 `*Server.aardio` 当**可选范例**，
   且**不要**把它列进 `_.aardio` 的 import 链（否则 `import 库` 会连带拉进 HTTP 依赖）。
 
-## 第 2 步：遵守 19 条硬规则
+## 第 2 步：遵守 20 条硬规则
 
 完整解释与反例见 `references/language-pitfalls.md`，这里只列会直接导致失败的：
 
@@ -85,6 +85,7 @@ default.aproj            工程文件（决定哪些目录嵌入 exe）
 | 17 | 函数实参位置不能写孤立的 `:`（会被当成具名参数），三元要写全 `? :` | 编译期语法错，**脚本零输出、不弹框、日志文件都不建** |
 | 18 | `string.replace(s,pat,rep)` 返回 **(新串, 替换次数)** 两个值；`table.push(t, replace(...))` 与 `return replace(...)` 都会把次数一起带出去 | 容器里莫名多出数字元素（典型：日志每行后面多一个 `0`），按行解析全错位 |
 | 19 | `process.kill(pid)` 内部是 `TerminateProcess(handle, 0)`，**被杀进程的退出码正好是 0**；且 kill 后 `p.read()` 直接返回 null，读循环里的停止检查根本走不到 | 点了"停止"、进程也确实死了，上层却把这一站记成"成功"，状态栏报"成功 1 个"。循环退出后要再查一次停止标志，见 `cli-wrapper-gui.md` §9.1 |
+| 20 | 控件挂 `wndproc` 表时：处理器是 **4 参**（`hwnd,message,wParam,lParam`）**没有 `this`**，表键必须 `tonumber(hwnd)` 归一化（`ctrl.hwnd` 是 `addr`，回调里是整数） | 三处任错一处都**无报错**，只表现为"钩子进去了但值全错"（典型 `BM_GETCHECK` 恒 0），见 `language-pitfalls.md` §38 |
 
 ## 第 3 步：调用 Win32 / COM 的标准姿势
 
@@ -105,6 +106,9 @@ vtable 按**槽位下标**声明，用不到的槽位写 `ptr v14 = "int()";` �
 
 任何交付前至少跑通下面三层中的前两层：
 
+0. **语法体检**（先做这一步，否则后面全是瞎猜）：`test/check_syntax.aardio` 用
+   `loadcode(code,"="++path)` 逐文件编译（**只编译不执行**），把 `{Line}`/`{Error}`/`{Near}`
+   写进日志。语法错**不弹框、不写日志、脚本一行都不跑**，光看"没反应"能查一小时。
 1. **无界面自检**：`test/selftest_xxx.aardio` 里 `import` 目标库、断言、把结果写进日志文件；
    由 `aardio_ide.py run <aproj> test/selftest_xxx.aardio` 触发，读日志文件判断。
 2. **接口级验证**：服务起来后用 curl / Python 独立校验协议字节，不依赖自家网页。
@@ -192,6 +196,23 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 `WM_GETFONT` 看字体名**、`EnumChildWindows` 抓坐标比设计基准、连续 3 轮最大化/还原后逐像素比对。
 现成脚本：`assets/styled-gui-skeleton/tools/verify_layout.py`（`fonts` / `rects` / `shot` / `rounds`）。
 
+### 补：如果窗口壳体不能动（要系统标题栏 / 已有 `BM_CLICK` 自动化）
+
+那就**一个控件类都别换**，只给原生控件加 `BS_OWNERDRAW` 自绘 —— 见 `gui-styling.md` **§11**。
+不看会返工的五条：
+
+| # | 结论 | 依据 |
+| --- | --- | --- |
+| 1 | 按钮保持 `cls="button"` + **创建时** `ownerDraw=true`，挂 `onDrawItem(item,sx,sy)` 自己画。换 `plus` 会丢掉 `BM_CLICK`/Tab/IME，已有验收脚本全废 | §11.1 |
+| 2 | **`BS_OWNERDRAW` 之后 `BM_GETCHECK`/`BM_SETCHECK` 系统不再维护**（不再是 `BS_AUTOCHECKBOX`）：`ctrl.checked` 恒 false、外部脚本读勾选态恒 0 → 必须用控件 `wndproc` 表把这两条消息接回来 | §11.3 |
+| 3 | 自绘按钮**绝不能套 `win.ui.tracker`**：它的 `LBUTTONUP` 自己调一次 `oncommand` 又 `return null`，系统再发一次 `BN_CLICKED` → **点一次执行两遍**（后退退两页）。自己 `TrackMouseEvent` + `WM_MOUSELEAVE`，按下态用 `WM_DRAWITEM` 的 `ODS_SELECTED` | §11.2，附实测计数表 |
+| 4 | 圆角输入框 = `bkplus` 圆角框画在**窗体背景**上 + 内缩 3px 的原生 `EDIT`。画在 EDIT 自己身上会被矩形窗口切成方角 | §11.4 |
+| 5 | 自绘控件里的文字用 **GDI `DrawText`**，不要 GDI+ `drawString`（中文出重影）；顺序：GDI+ 画完先 `g.delete()` 再画字 | §11.5 |
+
+图标另有三条：`default.aproj` 写 `icon="\app.ico"` + `winform.setIcon()`；**`WM_GETICON` 返回
+NULL 是正常的**（图标注册在窗口类上）；验发布版只能 `shell32.ExtractIconExW` + `DrawIconEx`
+逐像素比（见 §11.8）。
+
 ## 错误速查
 
 | 报错 / 现象 | 根因 | 修法 |
@@ -277,23 +298,35 @@ lib/<cli>/runner.aardio  工作线程 + 跨线程攒批 + 批量调度
 | 数组字面量报 `预期:'}'` | 相邻字符串之间漏了分号：`{ "a" "b" }` | 写 `{ "a"; "b" }` |
 | 解析命令行参数时"未知项"数量对不上、`argv[0]` 取到 null | **手写表字面量是 1 基，`string.cmdline` 的结果是 0 基**，同一个数组两种基址 | 先判基址：`var base = 1; if(type(argv[0])=="string") base = 0;` |
 | 点了关闭按钮程序直接退出 / 最小化没进托盘 | `onClose` 与 `onMinimize` 的返回值语义**相反**：`onClose` 返回 `false` 才取消关闭，`onMinimize` 返回 `true` 才取消默认最小化 | 托盘常驻要两个都写，且**两个开关各自独立判定**（别写成"勾了最小化才允许关闭隐藏"，见 `gui-and-project.md` §9）；托盘回调消息固定 `0xACCF`（按 lParam 分发 `0x202`/`0x205`），弹菜单前必须 `win.setForeground(hwnd,true)` |
+| 自绘复选框（`BS_OWNERDRAW`）勾选态读不到：`ctrl.checked` 恒 `false`、`BM_GETCHECK` 恒 0、验收脚本一直 FAIL | 加了样式位 `0xB` 之后就**不再是 `BS_AUTOCHECKBOX`**，系统不再维护勾选态（`BM_SETCHECK` 也失效） | 用控件 `wndproc` 表接管 `0x00F0` / `0x00F1` 两个消息；表键要 `tonumber(hwnd)` 归一化，处理器**4 参**，见 `gui-styling.md` §11.3 + `language-pitfalls.md` §38 |
+| 自绘按钮**点一次执行两遍**（后退退两页、刷新刷两次） | 套了 `win.ui.tracker`：它 `LBUTTONUP` 里自己调 `oncommand` 再 `return null`，系统随后又发一次 `BN_CLICKED` | 去掉 tracker，自己 `TrackMouseEvent` + `WM_MOUSELEAVE`，按下态用 `ODS_SELECTED`；实测计数表见 `gui-styling.md` §11.2 |
+| 挂了 `wndproc` 但"钩子明明进去了、值全错"（`BM_GETCHECK` 仍恒 0） | 处理器写成 5 个参数（实参整体右移一位），或表键用了 `ctrl.hwnd`（`addr`）而回调里是整数 | 4 参；键统一 `tonumber()` 归一化，见 `language-pitfalls.md` §38 |
+| 自绘复选框"怎么点都勾着"（永远翻不回去） | `st.checked = st.checked ? false : true` —— 三元真分支落假值会退化，恒为 `true` | 改 if/else（同 §18 的 `0`/`false` 退化） |
+| 脚本**一行日志都没写、也不弹框**，IDE 也没停在某行 | **编译期语法错**：不执行任何代码、不写日志、不弹 `#32770`，只在 IDE 状态栏闪一下「脚本错误 行号」 | 用 `loadcode(code,"="++path)` 自己做语法体检（只编译不执行），脚本 `assets/project-skeleton/test/check_syntax.aardio`；见 `verification.md` 陷阱 14 |
+| `{Expected}:'<name>'  {Near}:'self'` | `self` 是**保留字**，不能当变量名（报错完全不提"保留字"） | 换 `selfPath` / `me`；见 `language-pitfalls.md` §14 |
+| 写日志那段报 `Attempt to call: null`，日志停在半截 | 用了 `string.append`（**不存在**）；追加写是 `string.save(path, text, true)` | 换 `string.save(p, s, true)`；见 `verification.md` 陷阱 14 |
+| 像素断言全红，采到的颜色像"泛黄的壁纸色" `(191,153,112)` | 屏幕护眼/蓝光滤镜把纯白压掉了 + 窗口没真在前台（`SetForegroundWindow` 被静默忽略） | 用已知纯白反推三通道增益，采样后换算回真实色；前置后用 `WindowFromPoint`+`GetAncestor(GA_ROOT)` 复核；见 `verification.md`「像素断言的三个前提」 |
+| 任务栏/标题栏还是默认图标；`WM_GETICON` 拿不到图标 | `win.form` 把图标注册在**窗口类**上（`hIcon=_HAPPICON`），窗口实例本身没有；且只设了 aproj 或只设了 `setIcon` | 三处都设（aproj `icon=` / `setIcon()` / 多尺寸 ico）；验类图标用 `GetClassLongPtr(GCLP_HICON)`，验发布版用 `shell32.ExtractIconExW` + `DrawIconEx` 逐像素比；见 `gui-styling.md` §11.8 |
+| 编译报 `The first letter of the reserved constant name must be capitalized!` | `::` 后面写了小写开头的标识符（`::win.getStyle`）—— `::` 只认大写开头的保留常量名 | 命名空间成员用 `..win.getStyle` / `win.getStyle`；顺带记牢是 `win.getClass`（没有 `getClassName`）、`win.getStyleEx`（没有 `getExStyle`），见 `language-pitfalls.md` §36 |
 
 ## 资源索引
 
 | 文件 | 内容 |
 | --- | --- |
-| `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法（§33 `fsys.dlg.save` 参数位、§34 窗口过程异常只弹一次、§35 `string.repeat`、§36 `::` 命名空间） |
+| `references/language-pitfalls.md` | 语言/运行时硬规则逐条详解，附错误现象与正确写法（§33 `fsys.dlg.save` 参数位、§34 窗口过程异常只弹一次、§35 `string.repeat`、§36 `::` 命名空间与 `win.getClass/getStyleEx`、**§38 控件 `wndproc` 表：4 参 / `this` 未绑定 / 表键 `tonumber` 归一化 / `BS_OWNERDRAW` 弄丢 `BM_GETCHECK`**） |
 | `references/win32-com.md` | raw API、结构体、COM vtable、GDI+、字节缓冲区、结构体尺寸自检 |
 | `references/http-threads.md` | simpleHttpServer 全用法、**asyncHttpServer 对比与选型**（§12）、**给子路由挂反代的边界**（§13）、**服务端渲染页面的前端过滤**（§14）、**内存/阻塞四陷阱：POST 回调前整读 body、同名用户库被标准库遮住、`writeBuffer` 的 10035 队列、目录页整页拼串**（§15，含实测数字）、流式推流、线程模型、thread.table 总线 |
 | `references/gui-and-project.md` | win.form / DSG 设计器块、**窗口缩放与控件自适应 `anchors`（§1.1，含默认行为陷阱、四字段语义表、分栏换算、minmax）**、控件与事件（含 edit 只认 CRLF、add 必须具名）、**richedit 日志面板的容量与性能实测**（§3.1）、**日志框右键菜单与选区 API**（§3.2，wndproc[0x007B] + popmenu）、**日志自动滚屏与「是否在底部」判定**（§3.3，GetScrollInfo 像素单位 + EM_LINESCROLL）、**托盘常驻时 onClose/onMinimize 的返回值差异**（§9）、**show() 不激活导致无边框窗口不进任务栏/Alt+Tab**（§10）、.aproj 与嵌入资源、库索引与 intellisense |
 | `references/cli-wrapper-gui.md` | **给 CLI 工具套 GUI 的完整手册**：值不值得套、CLI 摸底清单与探针脚本、32 位宿主驱动 64 位子进程（附 PE 头断言）、六件套库结构、`process.popen` 六个坑、参数构造与命令行预览、线程三条铁律与骨架、跨线程攒批、日志双写与实测性能、停止中断（kill 退出码是 0、收尾要把进度条与计数一起复位，§9.1/§9.2）、配置/列表分离持久化、打包发布、七层验证清单、常见 CLI 怪癖表 |
-| `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**`fonts.fontAwesome` 的 `WM_FONTCHANGE` 全局广播会把别人窗口挤回屏幕内（§5.4）**、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、验证五件套 |
-| `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击（plus 用 PostMessage 的实测对照）、**模态对话框必须脚本自己收（填名/点保存/超时 WM_CLOSE）**、**按 PID+`AARDIO_FORM` 类名定位而不是标题**、布局体检 |
+| `references/gui-styling.md` | **窗口美化手册**：`simpleWindow` 无边框标题栏（时序、skin、关闭红底、argbColor 顺序）、两套颜色写法（COLORREF/ARGB 与 `bkplus` 的智能识别）、`bkplus` 卡片、`plus` 全套 skin 状态与复选框/单选选中态、FontAwesome 字形表与验证、**`fonts.fontAwesome` 的 `WM_FONTCHANGE` 全局广播会把别人窗口挤回屏幕内（§5.4）**、**字体不继承导致的中文发虚**、**`preadjust` 手工重排与重影/散架的根因**、**缩放卡顿的根因与 `setPos` 替换法（§7.7，含 A/B 数据与外部计时脚本）**、**§11 保留原生壳体只美化控件（`BS_OWNERDRAW` 按钮/复选框、圆角输入框、GDI 画字、程序图标、最小骨架）**、验证五件套 |
+| `references/verification.md` | 三层验证法、无界面自检、协议探针、无头截图、GUI 真实点击（plus 用 PostMessage 的实测对照）、**模态对话框必须脚本自己收（填名/点保存/超时 WM_CLOSE）**、**按 PID+`AARDIO_FORM` 类名定位而不是标题**、布局体检、**陷阱 14：编译错误不弹框不写日志 → 用 `loadcode` 做语法体检**、**像素断言的三个前提（色偏标定 / 前台复核 / 采样避开文字）** |
 | `references/ide-automation.md` | WM_COPYDATA 驱动 IDE：原理、窗口定位、指令格式、坑 |
 | `references/dxgi-capture.md` | DXGI 桌面抓屏实战拆解：脏矩形、指针通道、会话重建、线格式 |
 | `references/binary-protocol.md` | 跨语言线格式：抄现成格式、12 字节紧凑头对齐写法、字节级自检、reserved 复用、四层验证（含第三方页面 CDP 验证法） |
 | `references/wasapi-audio.md` | **WASAPI 音频采集实战**：COM 声明约束、回环链路、设备名读注册表、24 字节音频包头、静音/心跳、定时器精度、Web Audio 抖动缓冲、音画同步与验证顺序 |
 | `scripts/aardio_ide.py` | 命令行驱动 IDE：`find` / `open` / `run` / `cmd`，路径自动探测 |
-| `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库） |
+| `scripts/ide_out.py` | 读 IDE 的**输出面板**文字（跨进程 `WM_GETTEXT`，编译错误显示在那里）+ `--dialogs` 枚举全部 `#32770` 对话框文字（运行时错误框） |
+| `assets/project-skeleton/` | 可直接复制的最小工程骨架（main 仅 GUI + lib 用户库）；附 `test/check_syntax.aardio`：**全工程语法体检**（`loadcode` 只编译不执行，逐文件报 `{Line}`/`{Error}`/`{Near}`） |
 | `assets/cli-gui-skeleton/` | **可直接复制的「CLI 套壳 GUI」骨架**，已实测跑通：批量列表 + 选项持久化 + 彩色日志 + 进度 + 停止 + 工作线程攒批 + 41 条自检。改 4 处即可接自己的 CLI |
 | `assets/styled-gui-skeleton/` | **可直接复制的「美化界面」骨架**，已实测跑通：无边框标题栏 + 三张圆角卡片 + 三套 plus 皮肤 + 复选/单选 + 进度 + 彩色日志 + `preadjust` 手工重排（50 个控件）。附 `tools/verify_layout.py`：截图 / 字体枚举 / 坐标打印 / 多轮最大化比对。改 DSG 与 preadjust 坐标即可 |
+| `assets/native-theme-skin/` | **「不换壳体、只美化原生控件」的参考实现**（`theme.aardio`，600 行）：三套按钮皮肤 + GDI+ 折线勾的复选框 + `bkplus` 圆角输入框 + 状态栏条；来自实测项目（40 条像素断言 + 298 条自检通过），收进技能包只改了 namespace 并重新编译校验 |

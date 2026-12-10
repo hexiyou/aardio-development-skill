@@ -14,5 +14,28 @@
 - 需要嵌入 exe 的资源目录（网页、图标）在 `.aproj` 里写 `embed="true"`，
   读取时同时对「嵌入路径 `/web/x.html`」和「`io.fullpath` 绝对路径」做兜底。
 
-验证顺序：IDE 里 F5 看到日志出现「就绪」→ 点按钮有输出 →
+验证顺序：先跑 `test/check_syntax.aardio`（全工程语法体检，`loadcode` 只编译不执行）→
+IDE 里 F5 看到日志出现「就绪」→ 点按钮有输出 →
 再写 `test/selftest_xxx.aardio` 做无界面自检（结果写日志文件，不依赖界面）。
+
+## test/check_syntax.aardio
+
+aardio 的**语法错误不弹框、不写日志**，脚本一行都不会执行（日志文件根本不存在），
+只在 IDE 状态栏闪一下「脚本错误 行号」。所以写完代码先跑这个体检，比肉眼找快得多：
+
+```sh
+python <技能目录>/scripts/aardio_ide.py run default.aproj test/check_syntax.aardio
+cat test/check_syntax.log      # 末行必须是 [SUMMARY] files=N err=0
+```
+
+失败时每个文件打印一段，行号精确：
+
+```
+ERR C:\...\test\zz_bad.aardio
+{Error}:
+{Line}:#3
+{Error}:The first letter of the reserved constant name must be capitalized!
+{Near}:'<constant>'
+```
+
+要检查的目录改脚本里的 `targets`（默认 `/main.aardio`、`/lib`、`/test`）。

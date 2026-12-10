@@ -1,11 +1,15 @@
-# 窗口美化手册（无边框标题栏 / 卡片 / plus 皮肤 / 图标 / 字体 / 布局时机）
+# 窗口美化手册（无边框标题栏 / 卡片 / plus 皮肤 / 图标 / 字体 / 布局时机 / 原生控件自绘）
 
 把「能用」的 aardio 界面做成「像现代桌面软件」的样子，实际只有五件事：
 **标题栏自绘、底色分层、控件换 plus、图标用字体、字体逐个写**。
 再加一件几乎所有人都会踩的事：**布局时机**。
 
+**如果你不能改窗口壳体**（要保留系统标题栏、或已有自动化依赖 `BM_CLICK`），
+直接跳到 **§11「保留原生壳体，只把原生控件画成现代样式」** —— 那条路线一个控件类都不换。
+
 本文所有结论都在 aardio 2026-12 版（`H:\Extra\aardio-202612`）实测过，
-样板工程是 `aardio-WebClone-GUI`（1000×760，51 个控件，含复选框/单选/进度/日志）。
+样板工程是 `aardio-WebClone-GUI`（1000×760，51 个控件，含复选框/单选/进度/日志）；
+§11 来自 `aardio-AuthBrowser`（1072×752，WebView2 壳）。
 
 ---
 
@@ -16,6 +20,7 @@
 | 内部小工具、几十行、用完就扔 | 不要美化。原生 `win.form` + `button` 半天就能交付 |
 | 会被别人用、要发出去、界面是产品的一部分 | 值得，且必须一次做对（下面整套 ≈ 250 行代码） |
 | 已经有界面，只想「好看一点」 | 只做 §1 标题栏 + §2 配色，收益 80%，成本 20% |
+| **壳体不能动**（要系统标题栏 / 已有 `BM_CLICK` 自动化） | 走 **§11** 原生控件自绘，别走 §1 的无边框 |
 
 美化的**主要风险不是难看，是布局散架**（§7）和**文字发虚**（§6）。
 这两件事的排查成本远高于写皮肤本身。
@@ -898,3 +903,438 @@ print("差异像素", diff, "/", a.size[0] * a.size[1])
 - [ ] 字体枚举 100% 雅黑；**连续 3 轮最大化/还原**无残影；两种尺寸坐标与设计一致
 - [ ] `verify_layout.py perf` 显示改尺寸 ≤150ms、最大化 ≤200ms，且不逐次恶化
 - [ ] 发布 exe 后**单独复制到空目录**跑一遍（确认字体/图标不依赖 IDE 环境）
+
+---
+
+## 11. 保留原生壳体：只把「原生控件」画成现代样式
+
+前面 §1~§10 走的是「无边框 + plus 全换」路线。**但有些工程不能这么改**，典型两种理由：
+
+- 窗口壳体是现成的、且它的原生特性正在被依赖（标题栏右键系统菜单、拖边改大小、
+  Aero Snap、双击最大化、多显示器间拖动时的 DPI 切换、任务栏缩略图、Alt+Space）；
+- 已经有一批**依赖 `BM_CLICK` / `BM_GETCHECK` 的验收脚本**，换成 `plus` 等于把它们全部重写。
+
+这一节讲第三条路线：**窗口类和控件类一个都不换，只加 `BS_OWNERDRAW` 自绘**。
+本节所有结论来自 `aardio-AuthBrowser`（WebView2 浏览器壳，1072×752，8 个按钮 /
+1 个地址栏 / 2 个复选框）的实测，配套自检 40 条像素断言 + 298 条无界面断言。
+
+### 11.0 先选路线（选错要返工）
+
+| 路线 | 控件类名 | `BM_CLICK` | 标题栏 | 标题栏右键菜单 | 自动化脚本改动 | 观感上限 |
+| --- | --- | --- | --- | --- | --- | --- |
+| A. 无边框 + `plus`（§1 / §4） | 变 `plus` 自定义窗 | **✗ 不吃**，要发鼠标消息 | 自绘 | 要自己实现 | 全部要改 | 最高 |
+| B. 只改配色（§2 / §8） | 原生 | ✓ | 系统 | 系统 | 零 | 中（还是系统灰框按钮） |
+| C. **原生类 + `BS_OWNERDRAW`** | **不变**（`Button`/`Edit`） | **✓** | 系统 | 系统 | 零 | 高（圆角扁平，自绘） |
+
+判据一句话：**「已经有能用的原生壳 + 已经有靠 `BM_CLICK` 的自动化」就选 C**；
+全新项目追求观感选 A；只想快选 B。
+
+C 为什么值得：壳体交给系统等于白拿下面这些，一行代码都不用写 ——
+拖四条边/四角改大小、双击标题栏最大化、贴边分屏、标题栏右键系统菜单、
+Alt+Space、Alt+F4、任务栏缩略图、跨显示器 DPI 切换、无障碍与 IME。
+这些正是自绘标题栏方案要重实现、且最容易做漏的部分。
+
+### 11.1 按钮：一句 `ownerDraw=true`，类名还是 `Button`
+
+```aardio
+var btn = winform.add({
+	cls = "button";  text = "保存";
+	ownerDraw = true;                       //← 就这一句决定 BS_OWNERDRAW（样式低 4 位 = 0xB）
+	font = ..theme.font(-13);
+});
+btn.onDrawItem = function(item, sx, sy){    //sx/sy 是 DPI 缩放系数
+	// item.hDC      目标 DC
+	// item.rcItem   客户区矩形（left/top/right/bottom）
+	// item.itemState 位标志
+};
+```
+
+`itemState` 的位（自己画全靠它，系统不会替你选颜色）：
+
+| 位 | 值 | 含义 |
+| --- | --- | --- |
+| `ODS_SELECTED` | `0x1` | **按下态**（不是"被选中"，按钮上就等于鼠标按住） |
+| `ODS_DISABLED` | `0x4` | 禁用（`WS_DISABLED`） |
+| `ODS_FOCUS` | `0x10` | 有焦点（Tab 到它） |
+
+三条必须注意：
+
+1. **`ownerDraw=true` 只在创建时给**（`add()` 的参数里）。建完再 `win.modifyStyle` 补 0xB
+   是没验证过的路 —— 而且样式位改了却没有 `onDrawItem` 时，控件没有任何人能画它，
+   所以「一次写对」比事后补省事得多。
+2. **圆角之外那四个角必须自己刷成容器底色**。DC 里是上一帧的内容，
+   只 `fillRoundRect` 不 `fillRect` → 四角残留黑边或旧边框。
+3. 文字左右各留 2px 再 `DrawText`，否则「访问」这种两字按钮贴边显得挤。
+
+### 11.2 悬停与按下：不要用 `win.ui.tracker`（会让点击执行两次）
+
+`BS_OWNERDRAW` 只在**状态变化**时收到 `WM_DRAWITEM`，鼠标移上去系统什么都不发，
+所以悬停态得自己跟。但**千万别套 `win.ui.tracker`**：
+
+```aardio
+// tracker 的 WM_LBUTTONUP 处理（lib/win/ui/tracker.aardio）
+if(this.oncommand) this.oncommand(this.id,0);
+return null;          //← 让系统默认过程继续跑
+```
+
+对 `plus` 那种"没有原生通知"的控件这是对的；套在**真正的 BUTTON** 上时，
+系统随后还会发一次 `BN_CLICKED`，于是 `oncommand` 被调用**两次**。
+后果不是"多响一声"，而是后退/前进/刷新各执行两遍 —— **点一次后退退两页**。
+
+实测计数（同一按钮，`PostMessage(BM_CLICK)` 一次）：
+
+| 配置 | `oncommand` 被调用次数 |
+| --- | --- |
+| 原生 button（对照） | 1 |
+| 纯 ownerdraw | 1 |
+| ownerdraw + `win.ui.tracker` | **2** ← 元凶 |
+| ownerdraw + 空 `wndproc` 表 | 1 |
+| ownerdraw + 本节方案 | 1 |
+
+正确做法只有 20 行，按下态直接用 `ODS_SELECTED`，不用自己跟踪：
+
+```aardio
+var _trackMouseEvent = ::User32.api("TrackMouseEvent", "bool(struct& lpEventTrack)");
+
+ctrl.wndproc = {
+	[0x0200/*_WM_MOUSEMOVE*/] = function(hwnd, message, wParam, lParam){
+		if(st.tracking) return;                  //一次移入只登记一次
+		st.tracking = true;
+		_trackMouseEvent({ INT cbSize = 16; INT dwFlags = 0x2/*_TME_LEAVE*/;
+			int hwndTrack = hwnd; INT dwHoverTime = 0xFFFFFFFF/*_HOVER_DEFAULT*/; });
+		if(!st.hover){ st.hover = true; ctrl.redraw(); }
+	};
+	[0x02A3/*_WM_MOUSELEAVE*/] = function(hwnd, message, wParam, lParam){
+		st.tracking = false;
+		if(st.hover){ st.hover = false; ctrl.redraw(); }
+	};
+	[0x000A/*_WM_ENABLE*/] = function(hwnd, message, wParam, lParam){ ctrl.redraw(); };
+};
+```
+
+> 表式 `wndproc` 的处理器是 **4 个参数**、`this` 没绑定、表键要 `tonumber` 归一化 ——
+> 这三条都会导致"钩子静默失效"，见 `language-pitfalls.md` §38。别在这里凭直觉写 5 个参数。
+
+### 11.3 复选框：**`BS_OWNERDRAW` 会弄丢 `BM_GETCHECK`**
+
+这是整节最贵的一条。给 `BUTTON` 加 `BS_OWNERDRAW` 之后，它**不再是 `BS_AUTOCHECKBOX`**，
+系统不再维护勾选状态：
+
+| 想做的事 | 结果 |
+| --- | --- |
+| `SendMessage(h, BM_GETCHECK)` | **恒返回 0**（永远未勾选） |
+| `SendMessage(h, BM_SETCHECK, 1)` | **无效**（勾不出来） |
+| aardio 的 `ctrl.checked` | **恒为 `false`**（底层就是上面那条消息） |
+| `tools/xxx_check.py` 读勾选态做回归 | 全部报 FAIL，看着像"你把功能改坏了" |
+
+所以勾选态必须自己存、自己翻、**并把这两条消息接管回来**（否则控件对外契约没了）：
+
+```aardio
+_attach(ctrl, st, _drawCheck, {
+	[0x00F0/*_BM_GETCHECK*/] = function(hwnd, message, wParam, lParam){
+		var s = STATE[_key(hwnd)];
+		if(s && s.checked) return 1/*BST_CHECKED*/;
+		return 0/*BST_UNCHECKED*/;
+	};
+	[0x00F1/*_BM_SETCHECK*/] = function(hwnd, message, wParam, lParam){
+		var s = STATE[_key(hwnd)];
+		if(s){
+			if(wParam != 0) s.checked = true; else s.checked = false;
+			ctrl.redraw();
+		}
+		return 0;
+	};
+});
+```
+
+点击翻转**必须写 if/else**，写成三元就恒为 true：
+
+```aardio
+ctrl.oncommand = function(){
+	if(st.checked) st.checked = false;      //✓
+	else st.checked = true;
+	ctrl.redraw();
+};
+// st.checked = st.checked ? false : true;   //✗ 恒等于 true（三元真分支落假值会退化，§0 表第 13 条）
+```
+
+其余两个设计决定：
+
+- **为什么不用原生复选框**：不 ownerDraw 就是 Win95 凹框 + 黑勾，而且它**不吃 `bgcolor`**，
+  白底窗体上会露一块灰。
+- **为什么不用 `plus`**：`plus` 不响应 `BM_CLICK`（§4.5），已有验收脚本靠 `BM_CLICK`
+  点设置面板里的复选框，换 plus 就得全改成模拟鼠标 —— 这正是 §11.0 要避开的成本。
+- **勾为什么用 GDI+ 折线画，不用 FontAwesome**：注册图标字体要么广播 `WM_FONTCHANGE`
+  （把别人窗口挤回屏幕内，§5.4），要么自己 `AddFontResourceEx` + 私有字体族；
+  为一个勾不值当。折线还能精确控粗细和圆头（`lineCap=2` / `lineJoin=2`）。
+
+### 11.4 输入框：圆角外框画在**窗体背景**上，不画在 `EDIT` 身上
+
+`EDIT` 是矩形窗口，**把圆角画在它自己身上会被窗口边缘切成方角**。可行结构是两层：
+
+```
+bkplus  圆角外框（无窗口，直绘）  ← 画在窗体背景上，负责圆角 + 边框 + 底色
+  └─ 内缩 3px 的原生 EDIT        ← 直角落在白色填充内部，边框一个像素都不缺
+```
+
+```aardio
+var frame = win.add({ cls="bkplus"; bgcolor=0xFFFFFFFF;
+	border={radius=7; color=0xFFD3DAE5; width=1;} });
+var edit  = win.add({ cls="edit"; bgcolor=0xFFFFFFFF; ... });
+::SendMessageInt(edit.hwnd, 0xD3/*_EM_SETMARGINS*/, 0x3/*EC_LEFT|EC_RIGHT*/, (7<<16)|7);
+
+layout = function(x,y,w,h){
+	frame.setPos(x, y, w, h);
+	edit.setPos(x+3, y+3, w-6, h-6);        //内缩 3px，即 inset
+}
+```
+
+三个细节：
+
+- **`EM_SETMARGINS` 给左右各 7px**：原生单行 `EDIT` 内边距是 0，文字紧贴左边缘，
+  和外框圆角比例完全不搭。
+- **高度**：单行 `EDIT` 的文字是**顶部对齐**的，所以外框 28px、内缩后 22px 时，
+  文字中线正好和同排按钮的文字重合 —— 不用额外垂直居中。
+- **焦点边框**：边框画在外框上，所以由 EDIT 的 `onFocusGot` / `onFocusLost` 去改
+  `frame.border.color` + `frame.redraw()`。外框是 `bkplus`（无窗口）**收不到鼠标**，
+  点在那 3px 边框上不会聚焦 —— 和原生输入框行为一致，不值得为它加一层窗口。
+
+### 11.5 文字用 GDI `DrawText`，**不要**用 GDI+ `drawString`
+
+实测：GDI+ 的 `drawString` 在这个场景画中文会**出重影**（同一个字像被画两遍、边缘发灰），
+换成 GDI `DrawText` + `CreateFontIndirect` 立刻正常，而且走系统 ClearType，
+和旁边的原生控件（状态栏文字、菜单）观感一致。
+
+**顺序有讲究**：GDI+ 画完外框要**先 `g.delete()`（flush 到 DC）**，再换 GDI 画字；
+两者在同一个 HDC 上混用时，谁没释放画板谁的字就丢。
+
+```aardio
+var old = ::SelectObject(hdc, hfont);
+::SetTextColor(hdc, colorRef);
+::SetBkMode(hdc, 1/*_TRANSPARENT*/);
+var s = ..string.toUtf16(text);
+::DrawText(hdc, s, #s/2, rc, 0x20/*DT_SINGLELINE*/ | 0x4/*DT_VCENTER*/ | 0x1/*DT_CENTER*/);
+::SelectObject(hdc, old);
+```
+
+字体句柄按 `lf.h` + `lf.name` 缓存，DPI 变化时重建（先 `DeleteObject` 旧的）。
+`quality = 3`（灰度抗锯齿）比默认值在深色/浅色底上更稳。
+
+### 11.6 配色只有一处真相：ARGB 表 + `bgr()` 转换
+
+```aardio
+ARGB = {
+	primary = 0xFF2D6CDF;  primaryHover = 0xFF3C7BEA;  primaryDown = 0xFF1F55B8;
+	white   = 0xFFFFFFFF;  hover = 0xFFF1F5FD;  down = 0xFFE4EDFB;
+	border  = 0xFFD3DAE5;  borderHover = 0xFFB7C7E4;  borderFocus = 0xFF2D6CDF;
+	text    = 0xFF3D4A5C;  textMuted = 0xFF6B7686;  textDisabled = 0xFFA9B3C4;
+	subtle  = 0xFFF6F8FB;  divider = 0xFFE6EAF2;
+};
+```
+
+- GDI+ 直接吃 ARGB；**填到 `color` 属性或 `SetTextColor` 上必须先 `bgr()` 转 COLORREF**，
+  否则"蓝色变棕色"（见 §2.1）。
+- 只有 `bgcolor` 属性会自己识别 6 位/8 位（§2.2），别把这个宽容度推广到别的属性。
+- **禁用态也要给色**（`disabledBg` + `textDisabled`），否则禁用时冒出系统灰，
+  和整套风格断掉 —— 这是"美化做了一半"最常见的露馅点。
+
+### 11.7 1px 圆角边框要 `+0.5`
+
+GDI+ 的 1px 线画在**整数坐标**上会跨两个像素、糊成 2px：
+
+```aardio
+g.drawRoundRect(pen, x + 0.5, y + 0.5, w - 1, h - 1, r);
+g.pixelOffsetMode = 4/*_PixelOffsetModeHalf*/;
+g.smoothingMode   = 4/*_SmoothingModeAntiAlias*/;
+```
+
+### 11.8 程序图标（exe / 任务栏 / 标题栏）
+
+三处都要设，少一处就是"任务栏还是默认图标"：
+
+| 位置 | 做法 |
+| --- | --- |
+| 工程（exe 文件图标） | `default.aproj` 里 `icon="\app.ico"` —— **编译期嵌进 exe** |
+| 运行时窗口图标 | `winform.setIcon("/app.ico")`（在 `show()` 之前，路径用 `$` 相对应用程序根） |
+| .ico 内容 | **多尺寸**：16/20/24/32/48/64/128/256，缺小尺寸就会被缩放糊掉 |
+
+**验收有两个反直觉点：**
+
+1. **`WM_GETICON` 返回 NULL 是正常的**。`win.form` 把图标注册在**窗口类**上
+   （`hIcon = _HAPPICON`），窗口实例本身没有图标。要查就查类图标：
+   `GetClassLongPtr(hwnd, GCLP_HICON)`。
+2. **发布版图标只能从 exe 里取**：`shell32.ExtractIconExW(exe, 0, ...)` +
+   `DrawIconEx(... DI_NORMAL)` 把图标画到 DIB 上，再与 `.ico` 里的同尺寸像素逐像素比。
+   - `ExtractIconExW` 在 **`shell32`**，不在 `user32`（在 user32 里找会报 `function not found`）。
+   - 64 位句柄必须**显式声明 `argtypes`**（`core.CreateDIBSection` / `user32.SelectObject`
+     不声明就 `OverflowError: int too long to convert`）。
+   - 实测通过线：94.5% 像素吻合、平均通道差 9.2（阈值取 90% / 14，
+     GDI 缩放与 alpha 混合会带来几个色阶的差异，不要定成 0）。
+
+**画图标本身的建议**（`tools/make_icon.py`，Pillow）：8 倍超采样后 `LANCZOS` 缩回；
+**48px 及以下单独出一版简化图形**（只留主体轮廓），16px 里塞细节等于一团糊。
+
+### 11.9 验证：像素断言前必须做三件预备
+
+这条路线的问题全部是"看着没问题，其实错了"，必须上像素断言。
+但**像素断言在真机上会骗你**，跑的之前先做三件事（详见 `verification.md` §像素断言的三个前提）：
+
+1. **标定屏幕色偏**（护眼/蓝光滤镜会把纯白 `(255,255,255)` 压成 `(191,153,112)`）；
+2. **确认窗口真的在最前面**（`SetForegroundWindow` 在调用方非前台时被静默忽略）；
+3. **采样点避开文字**（居中取点会读到文字色 `(61,74,92)`，而不是按钮底色）。
+
+另外两条断言写法值得抄：
+
+- **判断"是不是真圆角"**：取按钮**角像素**（应为容器底色）+ **上边中点**（应为边框色）。
+  方角按钮的角像素也会是边框色 —— 这是唯一能区分「真圆角」和「画了个圆角矩形但在矩形窗口里」的方法。
+- **判断复选框勾出来没有**：数勾选框区域里的**蓝色像素数**（勾出来 ~230，没勾 0），
+  不要读 `BM_GETCHECK`（你接管了才知道对不对，接管前恒 0，见 §11.3）。
+
+### 11.10 最小可抄骨架（约 120 行，只留核心）
+
+```aardio
+import gdip; import gdip.graphics; import gdip.solidBrush; import gdip.pen; import gdip.path;
+import win.ui.ctrl.edit; import win.ui.ctrl.bkplus;
+namespace mytheme;
+
+RADIUS = 7;
+ARGB = { primary = 0xFF2D6CDF; hover = 0xFFF1F5FD; border = 0xFFD3DAE5;
+         text = 0xFF3D4A5C; white = 0xFFFFFFFF; };
+
+var _trackMouseEvent = ::User32.api("TrackMouseEvent", "bool(struct& lpEventTrack)");
+var STATE = {};
+
+_key = function(x){
+	if(!x) return 0;
+	if(type(x) == type.table && x.hwnd) x = x.hwnd;
+	var n = tonumber(x);
+	if(n === null) return 0;
+	return n;
+};
+
+bgr = function(argb){
+	return ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF);
+};
+
+var _fontOf = function(ctrl, st){
+	var lf = ctrl.getFont ? ctrl.getFont(true) : ctrl.font;
+	if(!lf) return null;
+	if(!st.hfont || st.lfH != lf.h){
+		if(st.hfont) ::DeleteObject(st.hfont);
+		st.lfH = lf.h;
+		st.hfont = ::CreateFontIndirect(lf);
+	}
+	return st.hfont;
+};
+
+var _text = function(hdc, text, hfont, colorRef, w, h, align){
+	if(!text || !#text || !hfont) return;
+	var old = ::SelectObject(hdc, hfont);
+	::SetTextColor(hdc, colorRef);
+	::SetBkMode(hdc, 1);
+	var s = ..string.toUtf16(text);
+	var flags = 0x20 | 0x4;
+	if(align == "center") flags = flags | 0x1;
+	::DrawText(hdc, s, #s/2, ..RECT(0, 0, w, h), flags);
+	::SelectObject(hdc, old);
+};
+
+var _drawButton = function(ctrl, item, st){
+	var rc = item.rcItem;
+	var w, h = rc.right - rc.left, rc.bottom - rc.top;
+	if(w <= 0 || h <= 0) return;
+
+	var disabled = (item.itemState & 0x4) ? true : false;
+	var down     = (item.itemState & 0x1) ? true : false;
+
+	var bg;
+	if(disabled) bg = 0xFFF7F9FC;
+	elseif(down) bg = 0xFFE4EDFB;
+	elseif(st.hover) bg = ARGB.hover;
+	else bg = ARGB.white;
+
+	var g = ..gdip.graphics(item.hDC);
+	g.smoothingMode = 4; g.pixelOffsetMode = 4;
+
+	var clear = ..gdip.solidBrush(st.parentBg);      //圆角外的四个角
+	g.fillRect(clear, 0, 0, w, h); clear.delete();
+
+	var brush = ..gdip.solidBrush(bg);
+	g.fillRoundRect(brush, 0, 0, w, h, ..math.floor(RADIUS * st.sx)); brush.delete();
+
+	var pen = ..gdip.pen(ARGB.border, 1);
+	g.drawRoundRect(pen, 0.5, 0.5, w-1, h-1, ..math.floor(RADIUS * st.sx)); pen.delete();
+
+	g.delete();                                       //必须先释放再上 GDI 画字
+	_text(item.hDC, ctrl.text, _fontOf(ctrl, st), bgr(ARGB.text), w, h, "center");
+};
+
+var _attach = function(ctrl, st, painter, hooks){
+	STATE[_key(ctrl)] = st;
+	ctrl.onDrawItem = function(item, sx, sy){
+		st.sx = (sx && sx > 0) ? sx : 1;
+		painter(ctrl, item, st);
+	};
+	var proc = {
+		[0x0200] = function(hwnd, message, wParam, lParam){
+			if(st.tracking) return;
+			st.tracking = true;
+			_trackMouseEvent({ INT cbSize = 16; INT dwFlags = 0x2;
+				int hwndTrack = hwnd; INT dwHoverTime = 0xFFFFFFFF; });
+			if(!st.hover){ st.hover = true; ctrl.redraw(); }
+		};
+		[0x02A3] = function(hwnd, message, wParam, lParam){
+			st.tracking = false;
+			if(st.hover){ st.hover = false; ctrl.redraw(); }
+		};
+		[0x000A] = function(hwnd, message, wParam, lParam){ ctrl.redraw(); };
+	};
+	if(hooks){ for(k, v in hooks){ proc[k] = v; } }
+	ctrl.wndproc = proc;
+	ctrl.redraw();
+};
+
+button = function(ctrl){                          //ctrl 必须在 add() 时 ownerDraw=true
+	return _attach(ctrl, { hover=false; tracking=false; sx=1; parentBg=ARGB.white; }, _drawButton);
+};
+
+checkbox = function(ctrl, checked){               //画法见 §11.3，这里只列状态接管
+	// _drawCheck 就是「圆角方块 + 两段折线勾 + 右侧文字」，完整版见 assets/native-theme-skin/theme.aardio
+	var st = { checked = checked ? true : false; hover=false; tracking=false; sx=1; parentBg=ARGB.white };
+	_attach(ctrl, st, _drawCheck, {
+		[0x00F0] = function(hwnd, message, wParam, lParam){
+			var s = STATE[_key(hwnd)]; if(s && s.checked) return 1; return 0; };
+		[0x00F1] = function(hwnd, message, wParam, lParam){
+			var s = STATE[_key(hwnd)];
+			if(s){ if(wParam != 0) s.checked = true; else s.checked = false; ctrl.redraw(); }
+			return 0; };
+	});
+	ctrl.oncommand = function(){
+		if(st.checked) st.checked = false; else st.checked = true;
+		ctrl.redraw();
+	};
+};
+
+check     = function(ctrl, on){ var s = STATE[_key(ctrl)]; if(!s) return; s.checked = on ? true : false; ctrl.redraw(); };
+isChecked = function(ctrl){ var s = STATE[_key(ctrl)]; if(!s) return false; return s.checked ? true : false; };
+```
+
+`_drawCheck` 与 `field()`（圆角输入框）的完整实现见
+**`assets/native-theme-skin/theme.aardio`**（600 行，三套按钮皮肤 + GDI+ 折线勾 + 三态边框 +
+`bkplus` 快速 `setPos`；来自实测项目，收进技能包只改了 namespace 并重新编译校验）。
+本节 11.10 的骨架是它的**最小可读子集**，抄骨架能用，但缺 `_drawCheck` 与 `field()`。
+
+### 11.11 落地检查清单
+
+- [ ] 按钮/复选框都是 `add({cls="button"; ownerDraw=true})`，**没有**改成 `plus`
+- [ ] 每个自绘控件都挂了 `onDrawItem`（否则白块）
+- [ ] 圆角外先 `fillRect(容器底色)`，四角没有残影
+- [ ] `wndproc` 处理器是 **4 参**、用闭包里的 `ctrl` 而不是 `this`、表键经 `_key()` 归一化
+- [ ] `win.ui.tracker` **没有**出现在 BUTTON 上（点一次只执行一次，用日志计数验）
+- [ ] 复选框：`BM_GETCHECK` 能读回真实状态、`BM_SETCHECK` 能改、点击能翻（三条都验）
+- [ ] 输入框圆角画在 `bkplus` 外框上、`EDIT` 内缩，点外框 3px 不聚焦（与原生一致）
+- [ ] 文字走 GDI `DrawText`，且 `g.delete()` 在 `DrawText` 之前
+- [ ] 颜色只在 ARGB 表里定义；`color` 属性/`SetTextColor` 都过了 `bgr()`
+- [ ] 禁用态有专门配色，切换后补 `redraw()`（`WM_ENABLE` 不一定触发重画）
+- [ ] 图标：aproj 的 `icon=` + `setIcon()` + 多尺寸 ico；发布版用 `ExtractIconExW` 逐像素比过
+- [ ] 像素断言跑之前标定过色偏、确认过窗口前置、采样点避开文字

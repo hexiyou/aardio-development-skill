@@ -98,7 +98,7 @@ u32.SendMessageW(hwndBtn, 0x00F5, 0, 0)    #BM_CLICK 真实点击
 **例外**：aardio 的 `plus` / `bkplus` 不是 native button，`BM_CLICK` 无效，要发
 `PostMessage(WM_LBUTTONDOWN/UP)`（见下面陷阱 2）。
 
-## GUI 点击/读字与自检脚本的十三个陷阱（BatchReplace / FileServer 实测）
+## GUI 点击/读字与自检脚本的十四个陷阱（BatchReplace / FileServer / AuthBrowser 实测）
 
 **1）读别的进程的 Edit 只能用 `WM_GETTEXT`。** `GetWindowTextLengthW` / `GetWindowText` 对**跨进程的
 Edit** 返回 0 / 空字符串（Static、Button 反而读得到，因为它们的文字就是窗口标题）。踩过一次：
@@ -259,6 +259,66 @@ UIA 也要引 COM（`UIAutomationClient`），在纯 Python + ctypes 环境里�
 另外注意 `SW_SHOW` 不等于"激活"，`SW_SHOWNOACTIVATE` 更不等于"不登记"——
 差异来自窗口有没有 `WS_CAPTION`，别拿有标题栏的窗口去套无边框窗体的结论。
 
+**14）脚本「什么都没发生」：先看日志文件存不存在，再用 `loadcode` 让程序自己报错。**
+
+aardio 的编译期错误（语法错）**不弹框、不写日志、脚本一行都不执行**，只闪一下
+IDE 状态栏。于是「脚本没反应」最常见的死法就是：你盯着日志文件等，而它根本没被创建。
+三种表现对应三种病，先分类再动手：
+
+| 现象 | 病因 |
+| --- | --- |
+| 日志文件**根本没建**，或只有第一行 `string.save(log,"")` 留下的 0 字节 | **编译期错误**（语法错）：脚本一行都没跑 |
+| 日志写了一部分就停，也没弹框 | 运行时异常被「同一条语句只弹一次」吞了（§34） |
+| 弹 `#32770` 卡住 | 未捕获的运行时异常，线程卡在模态循环里 |
+
+编译错去哪儿看（都实测过，别凭印象）：
+
+- IDE **右下角状态栏**出现 `脚本错误 <行号>:`，这段文字由一个 `RichEdit20W` 承载，
+  `WM_GETTEXT` 读到的**只有行号**；
+- **完整报错在 IDE 底部「输出」面板里，但面板不展开就读不到**（不会自动弹）；
+- `EM_GETTEXTEX(0x045E)` 跨进程读 RichEdit **无效**（返回 0），只有 `WM_GETTEXT` 能用；
+- 语法错误**不会**产生 `#32770`。
+
+**所以别去猜面板 —— 用 `loadcode` 让程序自己把错误写进文件。**
+`loadcode(code, "=" ++ path)` **只编译、不执行**（实测：被编译的文件里写 `string.save(...)`
+也不会落下副作用文件），编译失败时第二个返回值就是完整报错：
+
+```aardio
+var f, e = loadcode(string.load(p), "=" ++ p);
+if(!f) string.save(logPath, "ERR " ++ p ++ '\r\n' ++ tostring(e) ++ '\r\n', true);
+```
+
+现成脚本：`assets/project-skeleton/test/check_syntax.aardio`（遍历 main/lib/test，逐文件编译）。
+一条命令过全工程，输出长这样（行号精确到 `#3`）：
+
+```
+ERR ...\test\zz_bad.aardio
+{Error}:
+{Line}:#3
+{Error}:The first letter of the reserved constant name must be capitalized!
+{Near}:'<constant>'
+[SUMMARY] files=32 err=1
+```
+
+**检查器自己写错时，用 4 行引导脚本自举**（同一个 `loadcode` 再救一次）：
+
+```aardio
+var p = io.fullpath("/test/check_syntax.aardio");
+var f, e = loadcode(string.load(p), "=" ++ p);
+string.save(io.fullpath("/test/boot.log"), f ? "OK" : tostring(e));
+```
+
+本次就靠它一分钟内定位到「`var self = ...` —— `self` 是保留字」
+（报 `{Expected}:'<name>' {Near}:'self'`）。
+
+顺带两条同源的坑：**追加写文件是 `string.save(path, text, true)`**（第 3 参），
+`string.append` **不存在**（写成它 → 运行时报 `Attempt to call: null`，
+而日志停在半截，看着又像上面第二种病）。
+
+如果 IDE 的输出面板恰好是展开的，`scripts/ide_out.py` 能直接把面板文字读出来；
+加 `--dialogs` 还能把机器上所有 `#32770` 的文字打印出来（运行时错误框）——
+注意它会连**别人的**对话框一起打（实测能抓到网银盾、输入法之类），按 owner 过滤。
+
 **布局体检优于肉眼看图。** 逐控件 `GetWindowRect`（转成父客户区坐标）后：① 越界（`x+w > clientW`）；② 文字被裁 —— 用控件自己的字体 `DrawText(DT_CALCRECT|DT_WORDBREAK)`
 量出所需高度，比控件高度大 3px 就报警；③ 交互控件两两重叠。这套检查在 BatchReplace 上抓到
 "标签只差 2px 就断行"和"底部按钮只剩 6px 边距"，都是截图上看不出来的。
@@ -314,6 +374,50 @@ print("与源码一致:", body == open("web/index.html", "rb").read())
 ```
 
 比对通过 = 网页确实是编译期嵌进去的那一份，而不是"碰巧读到了旁边的文件"。
+
+## 像素级断言的三个前提（不做这三个，你会去改没有 bug 的代码）
+
+验配色/圆角/悬停这类"只能看"的东西，最后一定落到 `ImageGrab` 采点上。
+但采点断言在真机上极易**假红**——本项目第一次跑 40 条里 17 条红，界面其实全对。
+三个前提，缺一个就白跑：
+
+**① 标定屏幕色偏（护眼/夜间滤镜）。**
+环境开了蓝光滤镜时，纯白 `(255,255,255)` 被采成 `(191,153,112)` —— 所有期望色一起偏。
+做法：找一处**已知是纯白**的像素（本项目取工具栏最左侧 3px），反推三通道增益，之后所有采样都换算回真实色：
+
+```python
+def calibrate(win_hwnd):
+    x, y = client_to_screen(win_hwnd, 3, 20)          # 已知纯白处
+    r, g, b = ImageGrab.grab((x, y, x + 1, y + 1)).getpixel((0, 0))
+    return (255 / r, 255 / g, 255 / b)                # gain
+def px_true(gain, rgb):
+    return tuple(round(c * k) for c, k in zip(rgb, gain))
+```
+
+**② 确认窗口真的在最前面。**
+`SetForegroundWindow` 在**调用方不是前台进程时被静默忽略**（系统防抢焦点），
+`SetWindowPos(HWND_TOPMOST)` 也可能被别的 topmost 窗口挡住。
+所以前置动作之后必须复核，不能假定成功：
+
+```python
+h = user32.WindowFromPoint(POINT(cx, cy))
+h = user32.GetAncestor(h, 2)             # GA_ROOT
+assert h == main_hwnd, "窗口不在最前面，采到的会是壁纸色"
+```
+
+**③ 采样点必须避开文字。**
+按钮的几何中心往往正好压在一个汉字上 → 读到的是文字色 `(61,74,92)`，不是底色。
+安全取点：`(left + 6, top + h // 2)`（左边缘内 6px，垂直中点），或上边中点取边框色。
+
+**顺带记住三条「能真正区分做了和没做」的断言**（都实测过，都真的会变红）：
+
+| 想验 | 断什么 | 为什么别的判据不行 |
+| --- | --- | --- |
+| 真圆角（不是方角） | **角像素 == 容器底色**，且上边中点 == 边框色 | 方角按钮的四角也会是边框色 |
+| 悬停态 | 鼠标移入前后**同一像素**变色；移出后变回 | 只看"有没有变蓝"分不清 hover 和 focus |
+| 复选框勾画出来没有 | 勾选框区域**蓝色像素数** > 100（未勾时应为 0） | `BM_GETCHECK` 在接管前恒 0（`gui-styling.md` §11.3） |
+| 发布版 exe 的图标 | `shell32.ExtractIconExW` + `DrawIconEx` 逐像素比 `.ico` 同尺寸 | `win.form` 把图标注册在**窗口类**上，`WM_GETICON` 恒 NULL |
+| 自绘按钮只执行一次 | 日志里数 `oncommand` 次数 == 1 | "功能看着正常"——后退退两页也像正常 |
 
 ## 常见误判
 
