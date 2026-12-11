@@ -631,3 +631,95 @@ else{
   但 Alt+Tab 是否跟着出现取决于 shell，能抢前台时优先抢前台。
 - 同类症状的排查顺序：`GetWindowLong(hwnd, GWL_STYLE)` 看是否 `WS_POPUP` 且没有 `WS_CAPTION`
   → 看 `GetForegroundWindow()` 是否曾经等于自己 → 看 `IsWindowVisible`。三者都对上就是本条。
+
+## 11. 列表控件：`win.ui.grid` 单元格原地编辑
+
+`win.ui.grid(lv)` 是标准库给 `listview` 打的"可编辑单元格"补丁：不需要自绘、不需要
+另做控件，它往 listview 里 `addCtrl` 一个隐藏的 `edit` 当浮层，双击 / 空格 / 你自己调
+`beginEdit(row,col)` 时把它摆到单元格矩形上（`win/ui/grid.aardio:53-104`）。
+
+```aardio
+import win.ui.grid;
+var grid = win.ui.grid(winform.lv);              //★ ctor 第一行就是 `this = listview`，它直接改写 lv 对象
+grid.setColumns({"原文件名";"扩展名";"新文件名";"状态";"大小";"修改日期";"类型";"路径"});
+grid.setReadonlyColumns(1,2,4,5,6,7,8);          //也可传一个数组，或 -1 全禁
+if(grid.editBox) grid.editBox.font = fontSmall;  //★ 浮层是独立 edit，字体不跟 listview
+
+grid.onEditBegin = function(iItem,iSubItem){ editing = true; }
+grid.onEditChanged = function(text,iItem,iSubItem){
+	return iSubItem == 3;                        //★ 返回 false = 既不写回也不触发 onEditEnd
+}
+grid.onEditEnd = function(iItem,iSubItem){
+	editing = false;
+	//这里再取 lv.getItemText(iItem,3) 已经是新值
+}
+```
+
+不看会返工的六条（本项目实测）：
+
+| # | 结论 | 依据 |
+| --- | --- | --- |
+| 1 | **只传标题时列宽是"按标题长度比例自动分"的近似值，不是固定宽**，窗口变大也不会跟着变。`setColumns(fields, widths)` 的第二参只有传**数字数组**才生效（`listview.aardio:920-929`）。精确列宽一律 `lv.setColumnWidth(w,列序号)`，并在每次内容变化后重算（本项目在 `syncList` 末尾调一次 `layoutColumns(W)`），否则最大化后最后一列还是旧宽 | `listview.aardio:909-960`；本项目 `layoutColumns(W)` |
+| 2 | 浮层 `edit` 是**单独创建的**（`LOGFONT(h=12)`），不继承 listview 的字体 → 中文发虚、字号不一致。创建后手动设一次 `grid.editBox.font` | `grid.aardio:54-56` |
+| 3 | **单击某列直接进编辑**要自己挂 `prenotify[0xFFFFFFFE/*_NM_CLICK*/]`：先 `lv.hitTest()` 取 `row,col,flag`，`row==0` 直接返回，`flag & 0x08`（`LVHT_ONITEMSTATEICON`）说明点在复选框上、同样返回；否则 `grid.beginEdit(row,col)` | 本项目主程序，复选框列必须让位 |
+| 4 | **`prenotify` 是合并式赋值**，不是整表替换：控件基类 metaProperty 的 `_set` 走 `..table.assign(owner._prenotify, v)`（`win/ui/ctrl/metaProperty/_.aardio:411-417`）。所以单独加一个键**不会**冲掉 grid 自带的双击/空格/列排序钩子，也不用抢在 `onXxx` 之前。**要防的是同一个消息键被后来者覆盖**（例如再写 `lv.onClick` 会占掉 `NM_CLICK`），判据：自检里打印 `for(k,v in lv.prenotify)` 的实际键集合 | 实测：`-3/-2/-5/-101/-155/-108` 六键共存 |
+| 5 | 编辑框**不跟随滚动**：滚一行浮层就错位十几像素。`lv.wndproc` 里收 `WM_VSCROLL`/`WM_HSCROLL`/`WM_MOUSEWHEEL`，编辑中就先 `lv.setFocus()` 结束编辑 | 本项目 `lv.wndproc = {[0x0115]...}` |
+| 6 | 自动化测试要"先点进去再打字"：`hitTest()` 内部读 `win.getMessagePos()`（最后一条鼠标消息的坐标），**只发 `SendMessage` 不改鼠标位置会命中不到**；而 `WM_SETTEXT` 不进编辑框的 `EN_CHANGE`，**必须用 `EM_REPLACESEL`** 才能触发 `onEditChanged`/`onEditEnd` | `verification.md` 陷阱 8 |
+
+## 12. 系统文件对话框：要用 Vista+ 新版，就自己封 `IFileDialog`
+
+`fsys.dlg.open` / `saveOp` 底层是 `OPENFILENAME`，`fsys.dlg.openDir` 底层是
+`SHBrowseForFolder`（`BIF_*`）——都是 XP 时代的小方块：不能缩放、**不能输入路径定位**
+（只能一级级点开）。用户在"选文件夹"上抱怨的十有八九是这原因。
+
+标准库只给了文件夹的新版封装：`fsys.dlg.dir` / `fsys.dlg.dirs`（内部 `IFileOpenDialog` +
+`FOS_PICKFOLDERS`），**打开/保存文件没有**，得自己封。可直接拷进工程的成品见
+`assets/sysdlg/dlg.aardio`（约 100 行，含三个固定 clientGuid、过滤器、多选文件夹），要点如下：
+
+```aardio
+import com.interface.IFileOpenDialog;
+import com.interface.IFileSaveDialog;
+import com.interface.IFileDialog;
+
+var dlg = ..com.interface.IFileOpenDialog.create();
+dlg.SetOptions(0x40/*_FOS_FORCEFILESYSTEM*/ | 0x1000/*_FOS_FILEMUSTEXIST*/
+	| 0x800/*_FOS_PATHMUSTEXIST*/ | 0x8/*_FOS_NOCHANGEDIR*/);
+if(title) dlg.SetTitle(title);
+dlg.setClientGuid(GUID);            //★ 固定 GUID = 记住该对话框上次的位置与大小
+if(initialDir) dlg.setFolderPath(initialDir);
+if(defName) dlg.SetFileName(defName);
+var path;
+if(dlg.Show(ownerHwnd) >= 0){ path = dlg.getDisplayFilePath(); }
+..com.Release(dlg);
+```
+
+| 坑 | 现象 | 正解 |
+| --- | --- | --- |
+| 文件类型过滤器 | 库里 `setFileTypes` 有笔误（`filerSpec`），照抄会报参数错 | 直接调底层 `dlg.$SetFileTypes(n,{struct array[] = specs})` |
+| 结构体数组写法 | `{struct arr = specs}` 在 raw 回调里炸 `RAW CALLBACK ERROR` | aardio 惯用法是 **`{struct array[] = specs}`**，元素是 `{ustring name; ustring spec}` |
+| 不传 clientGuid | 每次都是系统默认小尺寸（用户以为"改不成大对话框"） | 三个用途各给一个固定 GUID，互不相同 |
+| 想截图验证 | DirectUIHWND 自绘，`PrintWindow` 出来纯白；`SetForegroundWindow` 又被静默忽略 | 断言**窗口尺寸 ~960×540 + `ToolbarWindow32` 文本含"地址:" + 底部 `Edit`**；要图就临时 `SetWindowPos(HWND_TOPMOST)` 后抓屏幕再取消 |
+| 老系统 | XP 上没有 `IFileDialog`（本项目只在 Win11 验证，未测 XP） | `fsys.dlg.dir` 内部有 `_WINXP → fsys.dlg.openDir` 的降级（`fsys/dlg/dir.aardio:14-17`），但 `dirs`（多选）不支持 XP；自己封的文件对话框建议先判 `_WINXP` 再决定走 `fsys.dlg.open/saveOp` |
+
+## 13. 悬浮提示：`win.ui.tooltip`
+
+一排缩写按钮（`[N]` `[E]` `[C]` …）必须有提示，否则用户只能猜。标准库已经很好用：
+
+```aardio
+import win.ui.tooltip;
+var tip = win.ui.tooltip(winform,{maxTipWidth = 520;topmost = true});
+try{ tip.setFont(fontSmall); } catch(e){}
+for(i=1;#CHIPS;1){
+	var txt = renamer.engine.tipOf(CHIPS[i]);       //文案集中放一处，界面只查表
+	if(#txt) tip.addTool(chipBtns[i],txt);
+}
+```
+
+- 默认 flags 是 `_TTF_SUBCLASS`：鼠标停上去系统自己弹，不用自己跟 `WM_MOUSEMOVE`；
+- 换行**必须自己写 `'\r\n'`**，工具提示不会按标点折行，一整句会拖成一条长条；
+- **不要指望改配色**：启用视觉样式（Win10/11 默认）时 `TTM_SETTIPBKCOLOR` /
+  `TTM_SETTIPTEXTCOLOR` 会被系统忽略——实测改完再截图**一个像素都不变**（图片二进制相同）。
+  系统米黄框反而更符合用户预期，别折腾；
+- "没弹出来"的排查顺序：① 控件是不是真的建了（`for(k,v in tip.tooltips)` 数一遍，
+  或把句柄写进自检状态）；② 控件是不是 `disabled`（禁用控件不弹）；③ **是不是在跑旧代码**
+  （见 `ide-automation.md` §4.2）。

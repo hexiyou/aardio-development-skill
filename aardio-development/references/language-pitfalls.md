@@ -1224,3 +1224,63 @@ _key = function(x){
 连 aardio 自己的 `ctrl.checked` 也恒为 `false`。
 要么用 §38 的表把这两条消息接回来，要么所有读写都走自己的 `theme.check/isChecked`。
 完整做法与为什么不用 plus 控件，见 `gui-styling.md` §11.3。
+
+## 39. `fsys.enum` 的回调里**不能再调 `fsys.findData`**
+
+枚举目录时想让回调顺手取文件的属性，最自然的写法是把 `fullpath` 再喂给 `fsys.findData`：
+
+```aardio
+fsys.enum(dir,"*.*",function(dir,filename,fullpath,findData){
+	var st = fsys.findData(fullpath);      //✗ 直接把这次枚举搞坏
+	...
+})
+```
+
+后果不是报错，而是 `findData` 内部又开了一次 `FindFirstFile`，把外层的枚举状态顶掉，
+于是**回调拿到的 `findData` 字段全变 `null`**，报出来是
+`{Name}:'dwFileAttributes' {Type}:null` —— 看起来像结构体声明问题，其实是枚举被破坏。
+
+正确做法：**回调第 4 个参数就是已经填好的 `findData`**（`dwFileAttributes`、`ftLastWriteTime`、
+`nFileSizeHigh/Low` 都在里面），直接用它，零额外系统调用：
+
+```aardio
+fsys.enum(dir,"*.*",function(dir,filename,fullpath,findData){
+	if(!filename) return;
+	var isDir = (findData.dwFileAttributes & 0x10/*_FILE_ATTRIBUTE_DIRECTORY*/) != 0;
+	var size = findData.nFileSizeHigh * 0x100000000 + findData.nFileSizeLow;
+	var ft = findData.ftLastWriteTime;
+	...
+})
+```
+
+顺带两条同一族的结论：
+
+- 要"收满就停"就在回调里 `return false`（见 `http-threads.md` §15.5），别 `break`；
+- 目录项的时间用 `findData.ftLastWriteTime` 时是 **UTC 的 FILETIME**，要本地时间得
+  `FileTimeToLocalFileTime` 再 `FileTimeToSystemTime`（`fsys.fromFileTime` 只做后者，
+  直接格式化会**差一个时区**，本项目实测差 8 小时）：
+
+```aardio
+var ftLocal = ..raw.buffer(8);
+var tm = ::SYSTEMTIME();
+if(::Kernel32.FileTimeToLocalFileTime(findData.ftLastWriteTime,ftLocal)
+	&& ::Kernel32.FileTimeToSystemTime(ftLocal,tm)){
+	var s = ..string.format("%04d-%02d-%02d %02d:%02d:%02d",tm.wYear,tm.wMonth,tm.wDay,tm.wHour,tm.wMinute,tm.wSecond);
+}
+```
+
+## 40. 模块文件要写自己的**子命名空间**，而且这个错 `loadcode` 查不出来
+
+`lib/a/b.aardio` 想被 `import a.b` 找到，文件里必须顶格写 **`namespace a.b;`**：
+
+```aardio
+//lib/renamer/dlg.aardio
+namespace renamer.dlg;      //✓  写成 namespace renamer; 就找不到
+```
+
+写成父命名空间时的现象是运行期 `namespace not found!`，而**语法体检（`loadcode`）完全正常** ——
+它只编译语法、不执行模块注册，所以"体检全绿 + 一跑就报"要优先怀疑命名空间/import 链，
+而不是语法。
+
+对照 `SKILL.md` 硬规则 1：**平铺函数**（文件里全是 `xxx = function(){}`）写 `namespace a.b;`；
+**有 class** 时写 `namespace a;` + `class b`（类名会自动变成 `a.b`）。

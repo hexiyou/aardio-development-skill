@@ -1,0 +1,110 @@
+//sysdlg.aardio —— 统一走 Vista+ 新版系统对话框
+//
+//为什么不用 fsys.dlg.open / saveOp / openDir：
+//  前两个底层是 OPENFILENAME、openDir 底层是 SHBrowseForFolder（BIF_*），
+//  都是 XP 时代的老对话框：窗口小、不能缩放、**不能输入路径定位**（只能一级级展开）。
+//新版（IFileOpenDialog / IFileSaveDialog，+ FOS_PICKFOLDERS 选文件夹）就是资源管理器里
+//  那个常规大对话框：顶部面包屑地址栏（点一下或 Ctrl+L 就能粘全路径回车跳转）、
+//  左侧快速访问、搜索框、可拖拽缩放。
+//
+//clientGuid：三个对话框各给一个固定 GUID = 各自记住上次的位置与大小；
+//  不传的话每次都回到系统默认尺寸（"方块形"就是默认尺寸太小）。
+import fsys.dlg.dir;                     //fsys.dlg.dir / dirs（内部就是 IFileOpenDialog + 0x20）
+import com.interface.IFileOpenDialog;
+import com.interface.IFileSaveDialog;
+import com.interface.IFileDialog;
+import com.interface.IShellItem;
+
+namespace sysdlg;
+
+//三个 GUID 互不相同：打开文件 / 保存文件 / 选文件夹 各自记忆窗口位置尺寸
+GUIDOPEN = "{7B0F4E6A-2C51-4F62-9B0D-3A1C55E8A101}";
+GUIDSAVE = "{7B0F4E6A-2C51-4F62-9B0D-3A1C55E8A102}";
+GUIDDIR = "{7B0F4E6A-2C51-4F62-9B0D-3A1C55E8A103}";
+
+//"文本文件|*.txt|所有文件|*.*" -> {{ustring name; ustring spec};...}
+//这里允许末尾多一个竖线，空项直接跳过
+_specs = function(filter){
+	var specs = {};
+	if(type(filter) == type.string && #filter){
+		var types = ..string.split(filter,"|");
+		for(i=1;#types;2){
+			var name = types[i];
+			var spec = types[i+1];
+			if(name && spec && #name && #spec){
+				..table.push(specs,{ustring name = name; ustring spec = spec;});
+			}
+		}
+	}
+	return specs;
+}
+
+//父窗口：既接受 win.form 对象，也接受裸句柄，省略则取当前活动窗口
+_hwnd = function(hwndOwner){
+	if(!hwndOwner) return ::User32.GetActiveWindow();
+	if(type(hwndOwner) == type.table){
+		var h = hwndOwner[["hwnd"]];
+		if(h) return h;
+	}
+	return hwndOwner;
+}
+
+//设置过滤器。注意库里的 setFileTypes 有个笔误（写作 filerSpec），这里直接调底层接口。
+//结构体数组必须用 aardio 的 `struct array[] = {...}` 写法，写成 {struct arr = ...} 会
+//在 raw 回调里炸成 "RAW CALLBACK ERROR"（实测）。
+_types = function(dlg,filter){
+	var specs = ..sysdlg._specs(filter);
+	if(!#specs) return;
+	dlg.$SetFileTypes(#specs,{struct array[] = specs});
+}
+
+//打开文件（单选）。返回路径；取消返回 null
+open = function(filter,title,initialDir,hwndOwner,defFile){
+	var dlg = ..com.interface.IFileOpenDialog.create();
+	//FOS_FORCEFILESYSTEM 只认真实文件系统项(排除"此电脑"这类虚拟项)
+	//FOS_FILEMUSTEXIST   必须选已存在的文件
+	//FOS_PATHMUSTEXIST   路径必须存在
+	//FOS_NOCHANGEDIR     不改变进程当前目录（否则 "./res/" 这类相对路径会失效）
+	dlg.SetOptions(0x40/*_FOS_FORCEFILESYSTEM*/ | 0x1000/*_FOS_FILEMUSTEXIST*/
+		| 0x800/*_FOS_PATHMUSTEXIST*/ | 0x8/*_FOS_NOCHANGEDIR*/);
+	if(title) dlg.SetTitle(title);
+	..sysdlg._types(dlg,filter);
+	dlg.setClientGuid(..sysdlg.GUIDOPEN);
+	if(initialDir) dlg.setFolderPath(initialDir);
+	if(defFile) dlg.SetFileName(defFile);
+
+	var path = null;
+	var hr = dlg.Show(..sysdlg._hwnd(hwndOwner));
+	if(hr >= 0/*_SUCCEEDED*/){ path = dlg.getDisplayFilePath(); }
+	..com.Release(dlg);
+	return path;
+}
+
+//保存文件（覆盖时确认）。返回路径；取消返回 null
+save = function(filter,title,initialDir,hwndOwner,defFile,defExt){
+	var dlg = ..com.interface.IFileSaveDialog.create();
+	dlg.SetOptions(0x2/*_FOS_OVERWRITEPROMPT*/ | 0x40/*_FOS_FORCEFILESYSTEM*/
+		| 0x800/*_FOS_PATHMUSTEXIST*/ | 0x8/*_FOS_NOCHANGEDIR*/);
+	if(title) dlg.SetTitle(title);
+	..sysdlg._types(dlg,filter);
+	dlg.setClientGuid(..sysdlg.GUIDSAVE);
+	if(initialDir) dlg.setFolderPath(initialDir);
+	if(defFile) dlg.SetFileName(defFile);
+	if(defExt) dlg.SetDefaultExtension(defExt);
+
+	var path = null;
+	var hr = dlg.Show(..sysdlg._hwnd(hwndOwner));
+	if(hr >= 0/*_SUCCEEDED*/){ path = dlg.getDisplayFilePath(); }
+	..com.Release(dlg);
+	return path;
+}
+
+//选文件夹。multiSel = true 允许一次选多个，返回字符串数组；取消返回 null
+//fsys.dlg.dir 内部就是 IFileOpenDialog + FOS_PICKFOLDERS，XP 下自动降级回旧版
+dir = function(initialDir,hwndOwner,title,okLabel,multiSel){
+	var hwnd = ..sysdlg._hwnd(hwndOwner);
+	if(multiSel){
+		return ..fsys.dlg.dirs(initialDir,hwnd,title,okLabel,..sysdlg.GUIDDIR);
+	}
+	return ..fsys.dlg.dir(initialDir,hwnd,title,okLabel,..sysdlg.GUIDDIR);
+}
