@@ -1284,3 +1284,67 @@ namespace renamer.dlg;      //✓  写成 namespace renamer; 就找不到
 
 对照 `SKILL.md` 硬规则 1：**平铺函数**（文件里全是 `xxx = function(){}`）写 `namespace a.b;`；
 **有 class** 时写 `namespace a;` + `class b`（类名会自动变成 `a.b`）。
+
+## 41. 时间是 UTC 还是本地：`fsys.fromFileTime` / `lastModified` 都返回 **UTC 时间对象**
+
+`fsys.fromFileTime` 的实现是 `time(,'!%Y/%m/%d %H:%M:%S')` + `FileTimeToSystemTime(ft)`。
+FILETIME 本身就是 UTC，格式串首字符 `!` 又明确标了「这是 UTC」，所以拿到的是
+**UTC 时间对象**，不是本地时间（官方库里那句注释容易让人误解）。
+
+```aardio
+var t = ..fsys.fromFileTime(findData.ftLastWriteTime);
+t.format("%Y-%m-%d %H:%M")          //→ 15:15（UTC 墙钟，比北京时间早 8 小时）
+t.local().format("%Y-%m-%d %H:%M")  //→ 23:15 ✅
+```
+
+`fsys.file.lastModified()` 同理：内部 `tm.write.toGmtTime()`，返回 format 为
+`!%a, %d %b %Y %H:%M:%S GMT` 的 UTC 对象。**要显示给人看就 `.local()`；要写
+HTTP 头就直接 `tostring(t)`**（它已经是 RFC1123 GMT，别再套 `time.gmt()`）。
+
+`t.local()` 会原地改对象并返回自身（`t.local(true)` 才返回副本）；它靠格式串首字符
+`!` 判断需不需要换算，重复调用是安全的。
+
+## 42. time 对象是 **table**：塞进 `response.headers` 会静默丢头
+
+`type(time())` == `"table"`，`#time()` == `0`。而 simpleHttpServer 写响应头是：
+
+```aardio
+for (k, v in owner.headers) {
+    if( type(v) != 'table' ) owner.write(k, ": ", v, '\r\n');
+    else for(i=1;#v) owner.write(k, ": ", v[i], '\r\n');   // 多值头（Set-Cookie）
+}
+```
+
+所以 `response.headers["Last-Modified"] = ..time.gmt(mtime)` **一行都不会发出去**：
+它进了「多值头」分支，而 `#time对象 == 0`，循环零次。响应里既没有这个头，也不报错。
+
+同一类坑还有：`headers["Date"]`（官方库里用的是 `tostring(..time.gmt())`，是对的）。
+**任何写进 headers 的时间都必须 `tostring()`**。
+
+诊断手法：要断言「某个头存在」时，别只测业务语义，直接抓原始响应头看这一行在不在
+（`http.afterSend` 里 `readHeader()` 无参），缺失的头在业务层完全没有异常迹象。
+
+## 43. `for v in 表` 拿到的是**下标**，不是元素值
+
+```aardio
+var t = ..string.split("a,b,c", ",");
+for v in t { /* v 是 1,2,3，不是 "a","b","c" */ }
+```
+
+aardio 的泛型 for 遇到 table 会按「数组下标」迭代（等价于 `for(i=1;#t;1)`），
+所以 `for v in t` 里 `v` 全是数字。后面再拿它当字符串用（`string.trim(v)`、
+`string.find(v, ...)`）就会抛错。
+
+真实现场：写 HTTP 条件请求时用 `for v in ..string.split(inm, ",")` 逐个比对 ETag，
+`string.trim(1)` 直接抛异常 → **每个带 If-None-Match 的请求都变成 500**，而
+错误只在 `response.error` 的 `<pre>` 里，对外表现就是"某类请求突然全 500"。
+
+正确写法二选一：
+
+```aardio
+for(i=1; #list; 1){ var v = ..string.trim(list[i]); ... }   // 显式下标（推荐）
+for k,v in ..table.each(list) { ... }                        // 值迭代用 table.each
+```
+
+`for line in ..string.lines(text)` 那种能用，是因为 `string.lines` 返回的是**迭代器函数**，
+不是 table —— 两者别混。

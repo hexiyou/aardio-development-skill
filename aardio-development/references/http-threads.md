@@ -717,3 +717,51 @@ if(pending == 10035) break;    // 排队中 = 客户端太慢，主动放弃这�
 客户端读到 EOF 即结束），并且**枚举时就设上限**（`fsys.enum` 回调里 `return false` 提前停），
 尺寸/时间取 `findData`（`nFileSizeLow/High` + `ftLastWriteTime`），别对每个文件再 `CreateFile` 一次：
 3 万条目目录实测 13.8 秒 → 0.22 秒，就是这一处 `sizeOf/mtimeOf` 的差别。
+
+## 16. 条件请求（If-None-Match / If-Modified-Since）的正确口径
+
+自己写 `sendFile` 时不要只做 ETag，`If-Modified-Since` 补上后整体是这样的：
+
+```aardio
+var inm = request.headers["if-none-match"];
+if(type(inm) == "table") inm = ..string.join(inm, ",");   // 同名头多次 = 多值 table
+var notModified = false;
+if(inm !== null){                     //RFC 7232 §3.3：INM 存在就**不再看** IMS
+    if(..string.trim(inm) == "*") notModified = true;
+    else{
+        var list = ..string.split(inm, ",");
+        for(i=1;#list;1){             //★ 不能写 for v in list（拿到的是下标）
+            var v = ..string.trim(list[i]);
+            if(..string.startsWith(v,"W/")) v = ..string.right(v,#v-2);   //弱校验前缀
+            if(v == etag){ notModified = true; break; }
+        }
+    }
+}
+else{
+    var since = request.headers["if-modified-since"];
+    if(since){
+        var semi = ..string.find(since,";");                  //老客户端会跟 "; length=..."
+        if(semi) since = ..string.left(since, semi-1);
+        var tm = null; try{ tm = ..time.gmt(since); } catch(e){ }
+        if(tm && mtime) notModified = ..math.floor(tonumber(mtime)) <= tonumber(tm);
+    }
+}
+```
+
+四条要点：
+
+1. **优先级**：只要请求里有 `If-None-Match`（哪怕值不匹配），就必须忽略
+   `If-Modified-Since`。反过来（先判时间再判 ETag）会让缓存语义反掉。
+2. **文件时间要向下取整**：HTTP 日期只到秒，文件 mtime 带亚秒。直接 `mtime <= tm`
+   会把"同一秒内"判成已修改，304 永远命中不到。
+3. **非法日期要忽略**，不能因为解析失败就 304，也不能 500。
+4. **304 也要带 `ETag` / `Last-Modified`**（它们在判条件之前就写进 headers，别在
+   304 分支里清空）；响应体必须是空。
+
+实机验收（curl）：
+
+```
+curl -I 得到 Last-Modified；带同一个日期再请求 → 304 size=0
+日期改成 2000-01-01 → 200 且 body 完整
+带一个错的 If-None-Match + 对的 If-Modified-Since → 200（证明优先级）
+```
