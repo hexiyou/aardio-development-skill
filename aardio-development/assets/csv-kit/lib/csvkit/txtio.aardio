@@ -1,0 +1,75 @@
+//lib/renamer/txtio.aardio —— 文本清单读写（UTF-8 / UTF-8 BOM / UTF-16 BOM / GBK 都吃）
+import csvkit.text;
+
+namespace csvkit.txtio;
+
+var BOMUTF8 = ..string.char(0xEF,0xBB,0xBF);
+
+//把任意编码的字节串归一成 UTF-8
+//⚠ 不要用 `string.isUtf8` 的三态来判断编码：它返回 null 的含义只是「不是 UTF-8」，
+//  里面混着**纯 ASCII / 本机 ANSI(GBK) / UTF-16** 三种完全不同的情况（源码 builtin/string.aardio:139-151），
+//  把 null 当成"纯 ASCII 直接返回" → Excel 另存的 ANSI CSV 读进来就是乱码（实测）。
+//  正确做法是问 `string.getUtf(s)` 的位标志：&8 = UTF-8、&16 = UTF-16、&1 = 本机 ANSI。
+toUtf8 = function(s){
+	if(!s || !#s) return "";
+	var t = ..string.removeBom(s);
+	if(t == null) t = s;
+	if(!#t) return "";
+	var u = ..string.getUtf(t);
+	if(u & 8) return t;
+	if(u & 16) return ..string.fromUtf16(t,65001);
+	if(u & 1) return ..string.fromUtf16(..string.toUtf16(t,936),65001);
+	return t;              //兜底（实测纯 ASCII 的 getUtf 也是 8，走上面第一分支）
+}
+
+//读文本；返回 内容, 说明
+readText = function(file){
+	var s = ..string.load(file);
+	if(!s) return null, "读取失败（文件不存在或没有权限）";
+	return toUtf8(s), "";
+}
+
+//读一行一个的清单；返回 行数组, 说明
+readLines = function(file){
+	var s, why = ..csvkit.txtio.readText(file);
+	if(s == null) return null, why;
+	var arr = {};
+	var raw = ..string.split(s,'\n');
+	for(i=1;#raw;1){
+		var line = raw[i];
+		if(!line) continue;
+		if(..string.right(line,1) == '\r'){
+			line = ..string.left(line,#line - 1);
+		}
+		line = ..string.trim(line);
+		if(!#line) continue;
+		//允许用 # 或 ; 开头的注释行
+		var c1 = ..string.left(line,1);
+		if(c1 == "#" || c1 == ";") continue;
+		..table.push(arr,line);
+	}
+	return arr, "";
+}
+
+//保存文本（加 UTF-8 BOM，记事本/Excel 打开不乱码）
+saveText = function(file, text){
+	var body = text : "";
+	return ..string.save(file,BOMUTF8 ++ body);
+}
+
+//追加保存（同样带 BOM 只加一次由调用方保证；这里只追加内容）
+appendText = function(file, text){
+	return ..string.save(file,text : "",true);
+}
+
+//把一段文本转成 CRLF 行尾（edit 控件只认 CRLF）
+toCrlf = function(s){
+	return ..csvkit.text.toCrlf(s);
+}
+
+/**intellisense()
+csvkit.txtio = 文本清单读写（自动识别 UTF-8/GBK/BOM）。
+csvkit.txtio.readText(.(file) = 读整个文件并归一成 UTF-8。
+csvkit.txtio.readLines(.(file) = 一行一个的清单，跳过空行与 # ; 注释行。
+csvkit.txtio.saveText(.(file,text) = 保存为带 BOM 的 UTF-8。
+end intellisense**/

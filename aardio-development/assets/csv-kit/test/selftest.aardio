@@ -1,0 +1,118 @@
+//test/selftest.aardio —— csvkit 无界面自检（纯函数，不需要任何窗口）
+//
+//跑法（在工程根目录）：
+//    python <skill>/scripts/aardio_ide.py run default.aproj test/selftest.aardio
+//判据：test/_out/selftest.log 末行 `[SUMMARY] pass=N fail=0` 且 RESULT  ALL_OK
+//⚠ 只看「有没有 ERROR」不够：脚本中途抛异常时文件是半截的，必须校验汇总行。
+import fsys;
+import csvkit;
+
+var LOG = ..io.fullpath("test/_out/selftest.log");
+..fsys.createDir(..io.fullpath("test/_out"));
+..string.save(LOG,"");
+
+var out = {};
+var pass, fail = 0, 0;
+
+var L = function(s){ ..table.push(out,tostring(s)); };
+
+var eq = function(got,want,label){
+	if(tostring(got) == tostring(want)){
+		pass = pass + 1;
+		L("  ok   " ++ label);
+	}
+	else{
+		fail = fail + 1;
+		L("  FAIL " ++ label ++ "\r\n       want=[" ++ tostring(want) ++ "]\r\n       got =[" ++ tostring(got) ++ "]");
+	}
+}
+
+var dump = function(){
+	L("[SUMMARY] pass=" ++ pass ++ " fail=" ++ fail);
+	if(fail){
+		L("RESULT  HAS_FAIL");
+		..string.save(LOG,..table.concat(out,'\r\n'));
+	}
+	else{
+		L("RESULT  ALL_OK");
+		..string.save(LOG,..table.concat(out,'\r\n'));
+	}
+}
+
+try{
+	L("== 1. 编码器");
+	eq(..csvkit.csvio.encode({{"a";"b"};{"1";"2"}}),"a,b" ++ '\r\n' ++ "1,2" ++ '\r\n',"普通字段");
+	//★ 这里必须用单引号串：双引号串不处理 \n，"z\nw" 是 4 个字符、不含真换行
+	eq(..csvkit.csvio.encode({{"a,b";'x"y';'z' ++ '\n' ++ 'w'}}),'"a,b","x""y","z' ++ '\n' ++ 'w"' ++ '\r\n',"含逗号/引号/换行才加引号");
+	eq(..csvkit.csvio.encode({{"";""}}),"," ++ '\r\n',"空字段不加引号");
+	eq(..csvkit.csvio.encode({{"中文";"带 空格"}}),"中文,带 空格" ++ '\r\n',"中文与空格不需要引号");
+
+	L("== 2. 解析器");
+	var r1 = ..csvkit.csvio.parse("a,b,c" ++ '\r\n' ++ "1,2,3" ++ '\r\n');
+	eq(#r1,2,"两条记录");
+	eq(#r1[1],3,"第一条 3 列");
+	eq(r1[1][2],"b","第 2 列取值");
+
+	var r2 = ..csvkit.csvio.parse("a,,b,,");
+	eq(#r2[1],5,"空字段保留（a,,b,, 得 5 列）");
+
+	var r3 = ..csvkit.csvio.parse('a,"x""y",c');
+	eq(r3[1][2],'x"y','引号转义 ""');
+
+	var r4 = ..csvkit.csvio.parse('a,"x' ++ '\r\n' ++ 'y",c' ++ '\r\n' ++ "1,2,3");
+	eq(#r4,2,"字段内换行只算一条记录");
+	eq(#r4[1],3,"跨行记录仍是 3 列");
+	eq(r4[1][2],"x" ++ '\n' ++ "y","跨行字段内容（CRLF 归一成 LF）");
+
+	var r5 = ..csvkit.csvio.parse('');
+	eq(r5,null,"空文本返回 null");
+	var r6 = ..csvkit.csvio.parse("a,b" ++ '\r\n' ++ '"x,y');
+	eq(r6,null,"末尾引号未闭合返回 null");
+
+	L("== 3. 往返");
+	var rows = {{"原文件名";"含,逗号";'含"引号';"含" ++ '\n' ++ "换行"};{"中文名.txt";"b";"c";"d"}};
+	var txt = ..csvkit.csvio.encode(rows);
+	var back = ..csvkit.csvio.parse(txt);
+	eq(#back,2,"往返记录数");
+	eq(back[1][2],'含,逗号',"往返保留逗号");
+	eq(back[1][3],'含"引号',"往返保留引号");
+	eq(back[1][4],"含" ++ '\n' ++ "换行","往返保留换行");
+	eq(back[2][1],"中文名.txt","往返保留中文");
+
+	L("== 4. 表头契约");
+	var hd = {"名称";"大小";"路径"};
+	var ok1 = ..csvkit.csvio.checkHeader(hd,{"名称";"大小";"路径"});
+	eq(ok1,true,"表头一致");
+	var ok2, why2 = ..csvkit.csvio.checkHeader({"名称";"尺寸";"路径"},{"名称";"大小";"路径"});
+	eq(ok2,false,"表头文案不符要拒绝");
+	eq(..string.indexOf(why2,"第 2 列") ? true : false,true,"错误信息指出第几列");
+	var ok3 = ..csvkit.csvio.checkHeader({"任意"},null);
+	eq(ok3,true,"不传 expect 就跳过校验");
+
+	L("== 5. 文件读写（BOM / 编码）");
+	var f = ..io.fullpath("test/_out/_csvkit.csv");
+	..csvkit.txtio.saveText(f,..csvkit.csvio.encode(rows));
+	var raw = ..string.load(f);
+	eq(..string.left(raw,3),..string.char(0xEF,0xBB,0xBF),"导出带 UTF-8 BOM");
+	var lr, whyr = ..csvkit.csvio.load(f,{"原文件名";"含,逗号";'含"引号';"含" ++ '\n' ++ "换行"});
+	eq(lr != null,true,"load 成功：" ++ tostring(whyr));
+	if(lr){ eq(#lr,2,"load 得到 表头+1 行"); }
+	var ln, whyn = ..csvkit.csvio.load(f,{"名称";"大小";"路径"});
+	eq(ln,null,"表头不符时整包拒绝");
+	L("  拒绝原因：" ++ tostring(whyn));
+
+	var f2 = ..io.fullpath("test/_out/_csvkit_gbk.csv");
+	//把 UTF-8 内容转成 GBK 再存（模拟用户用记事本另存成 ANSI）
+	var gbk = ..string.fromUtf16(..string.toUtf16(..csvkit.csvio.encode(rows),65001),936);
+	..string.save(f2,gbk);
+	var lg = ..csvkit.csvio.load(f2);
+	eq(lg != null,true,"GBK 文件也能读");
+	if(lg){ eq(lg[2][1],"中文名.txt","GBK 中文没乱码"); }
+
+	dump();
+}
+catch(e){
+	fail = fail + 1;
+	L("RUNTIME ERR: " ++ tostring(e));
+	dump();
+}

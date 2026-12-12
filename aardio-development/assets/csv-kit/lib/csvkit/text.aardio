@@ -1,0 +1,89 @@
+//lib/renamer/text.aardio —— 纯文本工具
+//
+//为什么不用 string.replace：它走的是 aardio 的模式匹配语法，实测
+//  · 模式 ":" 匹配不到任何东西（静默返回原串）
+//  · 模式 "." 会匹配任意字符（"a.b.c" 全被替换掉）
+//  · 替换串里的反斜杠还有转义风险
+//凡是「用户输入的、期望按字面量处理」的替换，一律走 replaceLiteral。
+namespace csvkit.text;
+
+//字面量替换：返回 新串, 替换次数
+//aardio 的 string.replace 支持 "@" 前缀切换到「普通字符串替换」（实测：
+//  string.replace("02:38:58","@:","-") -> "02-38-58"，返回 新串,次数）。
+//不加 @ 时它按模式匹配解释，模式 ":" 匹配不到任何东西、"." 会匹配任意字符，
+//这两个坑都不会报错，只会静默给出错误结果。
+replaceLiteral = function(s, find, repl, all){
+	if(!#s) return s, 0;
+	if(!#find) return s, 0;
+	if(all == null) all = true;
+	if(all){
+		return ..string.replace(s,"@" ++ find,repl);
+	}
+	var p = ..string.indexOf(s,find);
+	if(!p) return s, 0;
+	var out = ..string.left(s,p - 1) ++ repl ++ ..string.sub(s,p + #find);
+	return out, 1;
+}
+
+//把所有换行归一成 CRLF（edit 控件只认 CRLF）
+toCrlf = function(s){
+	if(!s || !#s) return "";
+	var cr = ..string.char(13);
+	var lf = ..string.char(10);
+	var crlf = cr ++ lf;
+	var out = "";
+	var i = 1;
+	while(i <= #s){
+		var ch = ..string.sub(s,i,i);
+		if(ch == cr){
+			if(..string.sub(s,i + 1,i + 1) == lf){ i = i + 1; }
+			out = out ++ crlf;
+		}
+		elseif(ch == lf){
+			out = out ++ crlf;
+		}
+		else{
+			out = out ++ ch;
+		}
+		i = i + 1;
+	}
+	return out;
+}
+
+//把 CRLF / CR / LF 统一成 LF
+toLf = function(s){
+	if(!s || !#s) return "";
+	var cr = ..string.char(13);
+	var lf = ..string.char(10);
+	var out = "";
+	var i = 1;
+	while(i <= #s){
+		var ch = ..string.sub(s,i,i);
+		if(ch == cr){
+			if(..string.sub(s,i + 1,i + 1) == lf){ i = i + 1; }
+			out = out ++ lf;
+		}
+		else{
+			out = out ++ ch;
+		}
+		i = i + 1;
+	}
+	return out;
+}
+
+//左侧补零
+pad = function(v, digits){
+	var s = tostring(v);
+	var n = digits;
+	if(n == null) n = 1;
+	while(#s < n){ s = "0" ++ s; }
+	return s;
+}
+
+/**intellisense()
+csvkit.text = 纯文本工具（字面量替换、行尾归一、补零）。
+csvkit.text.replaceLiteral(.(s,find,repl,all) = 字面量替换，返回 新串,次数。all=false 只替换第一个。
+csvkit.text.toCrlf(.(s) = 换行归一成 CRLF。
+csvkit.text.toLf(.(s) = 换行归一成 LF。
+csvkit.text.pad(.(v,digits) = 左补零。
+end intellisense**/

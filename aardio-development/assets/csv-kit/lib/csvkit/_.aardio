@@ -1,0 +1,6 @@
+//lib/csvkit/_.aardio —— 库索引：import csvkit; 一次拿到整包
+import csvkit.text;
+import csvkit.txtio;
+import csvkit.csvio;
+
+namespace csvkit;

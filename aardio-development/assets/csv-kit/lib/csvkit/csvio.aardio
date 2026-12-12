@@ -1,0 +1,170 @@
+//lib/csvkit/csvio.aardio —— CSV 编解码（RFC4180）+ 表头契约校验
+//
+//为什么不直接用标准库 string.csv（实测对照见技能包 references/list-csv.md §7）：
+//它的 parse 其实能处理跨行字段/空字段/"" 转义，够"读成二维表"用；
+//真正缺的是这一层要的三件事：① 表头契约（列数 + 每列文案都对得上才收）
+//② 分层错误（文件级拒绝整包 / 记录级只跳过该行）③ 明确诊断（"末尾引号未闭合"）
+//另外 string.csv 的 each() 是逐行迭代，会把跨行字段拆断（实测同一文件 2 条变 3 条）。
+//
+//编码：字段含 , " CR LF 才加引号，内部引号翻倍；行尾 CRLF；文件另加 UTF-8 BOM（由 txtio 负责）。
+//解码：先按 \n 切行 —— 只有「引号数为奇数」的行才说明引号里的换行，拼到下一行继续，
+//      这样绝大多数行（无引号）走 C 层的 split，几万行也不会慢。
+import csvkit.text;
+import csvkit.txtio;
+
+namespace csvkit.csvio;
+
+var QUOTE = '"';
+var COMMA = ",";
+
+
+//字段需要加引号吗
+_needQuote = function(f){
+	if(!#f) return false;
+	if(..string.indexOf(f,COMMA)) return true;
+	if(..string.indexOf(f,QUOTE)) return true;
+	if(..string.indexOf(f,'\r')) return true;
+	if(..string.indexOf(f,'\n')) return true;
+	return false;
+}
+
+_escape = function(f){
+	if(!..csvkit.csvio._needQuote(f)) return f;
+	var inner = ..csvkit.text.replaceLiteral(f,QUOTE,QUOTE ++ QUOTE);
+	return QUOTE ++ inner ++ QUOTE;
+}
+
+//一个字段数组 -> 一行 CSV
+encodeRow = function(fields){
+	var cells = {};
+	for(i=1;#fields;1){
+		..table.push(cells,..csvkit.csvio._escape(tostring(fields[i])));
+	}
+	var line = "";
+	for(i=1;#cells;1){
+		line = line ++ (i > 1 ? COMMA : "") ++ cells[i];
+	}
+	return line;
+}
+
+//二维数组 -> 整份 CSV 文本（行尾 CRLF）
+encode = function(rows){
+	var lines = {};
+	for(i=1;#rows;1){
+		..table.push(lines,..csvkit.csvio.encodeRow(rows[i]));
+	}
+	return ..table.concat(lines,'\r\n') ++ '\r\n';
+}
+
+//解析一段记录（可能含引号包裹的逗号/换行）
+_parseRecord = function(rec){
+	var out = {};
+	var cur = "";
+	var inQuote = false;
+	var i = 1;
+	var len = #rec;
+	while(i <= len){
+		var ch = ..string.sub(rec,i,i);
+		if(inQuote){
+			if(ch == QUOTE){
+				//两个连续引号 = 一个字面量引号
+				if(..string.sub(rec,i + 1,i + 1) == QUOTE){
+					cur = cur ++ QUOTE;
+					i = i + 1;
+				}
+				else{
+					inQuote = false;
+				}
+			}
+			else{
+				cur = cur ++ ch;
+			}
+		}
+		else{
+			if(ch == QUOTE){ inQuote = true; }
+			elseif(ch == COMMA){
+				..table.push(out,cur);
+				cur = "";
+			}
+			else{ cur = cur ++ ch; }
+		}
+		i = i + 1;
+	}
+	..table.push(out,cur);
+	return out;
+}
+
+//文本 -> 记录数组（每项是一个字段数组）；返回 记录, 错误说明
+parse = function(text){
+	if(text == null) return null, "没有内容";
+	var s = tostring(text);
+	if(!#s) return null, "文件是空的";
+
+	var lines = ..string.split(s,'\n');
+	var rows = {};
+	var pending = "";
+	for(i=1;#lines;1){
+		var line = lines[i];
+		if(#line && ..string.right(line,1) == '\r'){
+			line = ..string.left(line,#line - 1);
+		}
+		var acc = pending ++ line;
+		pending = "";
+
+		//引号数为奇数 = 这一行的引号还没闭合，字段里带了换行
+		var _noQuote, qn = ..string.replace(acc,"@" ++ QUOTE,"");
+		if(qn % 2 == 1){
+			pending = acc ++ '\n';
+			continue;
+		}
+		if(!#..string.trim(acc)) continue;
+
+		if(qn > 0){
+			..table.push(rows,..csvkit.csvio._parseRecord(acc));
+		}
+		else{
+			..table.push(rows,..string.split(acc,COMMA));
+		}
+	}
+	if(#pending) return null, "文件末尾有未闭合的引号";
+
+	if(!#rows) return null, "文件里没有数据行";
+	return rows, "";
+}
+
+//表头契约校验：列数 + 每列文案都要与 expect 一致（表头字段会 trim，数据字段不 trim）
+//expect 省略/为空 = 不校验，直接通过
+checkHeader = function(header,expect){
+	if(!expect || !#expect) return true, "";
+	if(!header) return false, "缺少表头";
+	if(#header != #expect){
+		return false,..string.format("表头列数不对：应为 %d 列，实际 %d 列",#expect,#header);
+	}
+	for(i=1;#expect;1){
+		var got = ..string.trim(tostring(header[i]));
+		if(got != expect[i]){
+			return false,..string.format("第 %d 列表头应为「%s」，实际是「%s」",i,expect[i],got);
+		}
+	}
+	return true, "";
+}
+
+//读文件 + 解析 + 校验表头。**任何一步失败都返回 null** —— 调用方据此拒绝整包导入
+//返回 rows（含表头行）, ""；或 null, 原因
+load = function(file,expect){
+	var text, why = ..csvkit.txtio.readText(file);
+	if(text == null) return null, "读取失败：" ++ why;
+	var rows, perr = ..csvkit.csvio.parse(text);
+	if(!rows) return null, perr;
+	var ok, herr = ..csvkit.csvio.checkHeader(rows[1],expect);
+	if(!ok) return null, herr;
+	return rows, "";
+}
+
+/**intellisense()
+csvkit.csvio = CSV 编解码（RFC4180）+ 表头契约校验。
+csvkit.csvio.encode(.(rows) = 二维数组编码成 CSV 文本（行尾 CRLF）。
+csvkit.csvio.parse(.(text) = 解析成二维数组（保留空字段/引号内换行），返回 rows, 错误说明。
+csvkit.csvio.checkHeader(.(header,expect) = 校验表头是否与 expect 逐列一致，返回 ok, 说明。
+csvkit.csvio.load(.(file,expect) = 读文件（自动识别 BOM/编码）+ 解析 + 校验表头，失败返回 null,说明。
+end intellisense**/
